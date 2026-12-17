@@ -1,0 +1,23 @@
+# confidential ADPCM core and third-party libraries: local only, never committed
+third_party/
+# builds, results, local data
+out/
+data/
+# binaries, audio, archives, arrays
+*.so
+*.o
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.zip
+*.f32
+*.i16
+*.npz
+*.npy
+*.pt
+__pycache__/
+*.pyc
+.env
+*.key
+*.pem
