@@ -29,8 +29,8 @@ SN = "1051169105"
 BOARD = "PCA10175"
 DEVICEID = ("FC44B55F", "0000EEA1")      # FICR 0x0FFFE010, 0x0FFFE014
 FORBIDDEN = {"852005841", "440357374", "440361479", "1051879178"}
-NOHALT = Path("/home/jim/nr_training/out/fw_rev04_cpu_2026-12-14/nohalt.JLinkScript")
-NM = "/home/jim/ncs/toolchains/fbf7391cab/opt/zephyr-sdk/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-nm"
+NOHALT = Path(os.environ.get("NOHALT_SCRIPT", Path.home() / "nr_training/out/fw_rev04_cpu_2026-12-14/nohalt.JLinkScript"))
+NM = os.environ.get("ARM_NM", str(Path.home() / "ncs/toolchains/fbf7391cab/opt/zephyr-sdk/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-nm"))
 # the image may only touch the cpuapp code area of the DK map (0x0E030000 + 392 KB)
 APP_LO, APP_HI = 0x0E030000, 0x0E030000 + 392 * 1024
 

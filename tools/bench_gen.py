@@ -15,7 +15,7 @@ Vectors (1.5 s = 600 packets of 120 samples):
   burst  0.25 s  2 kHz tone bursts, 20 ms on / 30 ms off, -1 dBFS, hard onsets
 
 The confidential core is compiled from third_party/adpcm_core/ in place (never copied).
-Run with a Python that has numpy (+ soundfile for the voice file), e.g. /home/jim/nr_training/.venv/bin/python.
+Run with a Python that has numpy (+ soundfile for the voice file), e.g. ~/nr_training/.venv/bin/python.
 """
 from __future__ import annotations
 

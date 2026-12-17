@@ -59,7 +59,7 @@
 ### 2.4 镜像
 - 板型 `nrf54h20dk/nrf54h20/cpuapp`，**不用 sysbuild**。只出一个 app core 镜像：没有 MCUboot，没有 radio 镜像，也不生成 UICR/PERIPHCONF。
 - `CONFIG_SOC_NRF54H20_CPURAD_ENABLE=n`，radio core 不会被启动。另外关掉了 BT、GPIO、I2C、REGULATOR、MFD、SERIAL 和 USB。
-- 构建命令是 `bench/build_dk.sh`：nice 19，-j2，带 timeout，只读使用 `/home/jim/wmp_nrf_rel`（zephyr_2ea9eb8b 加各 module，不用 application/）。重复构建得到的 hex md5 完全相同。
+- 构建命令是 `bench/build_dk.sh`：nice 19，-j2，带 timeout，只读使用 `~/wmp_nrf_rel`（zephyr_2ea9eb8b 加各 module，不用 application/）。重复构建得到的 hex md5 完全相同。
 - 产物：
 
   | 文件 | 大小 | md5 |
@@ -123,8 +123,8 @@
 
 ### 4.3 烧录命令（未执行）
 ```
-cd /home/jim/adpcm_plus
-. /home/jim/nr_training/out/board_rec_2026-12-08/ncs_env.sh
+cd ~/adpcm_plus
+. ~/nr_training/out/board_rec_2026-12-08/ncs_env.sh
 python3 tools/bench_dk.py flash build/bench_dk_flash/adpcm_bench_v1.hex
 ```
 - 脚本先确认 hex 只落在 0x0E030000 加 392 KB 范围内，再跑 4.2 的检查，然后执行：
