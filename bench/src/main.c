@@ -104,6 +104,24 @@ int main(void)
     DWT->CYCCNT = 0;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 
+    /* v2: on the nRF54H20 DK the DWT cycle counter only runs once a debugger has
+     * attached (v1 measured 0 cycles until the RTT session connected). Wait until
+     * CYCCNT really advances before measuring; re-arm it every 100 ms. */
+    for (uint32_t n = 0;; n++) {
+        uint32_t a = DWT->CYCCNT;
+        k_busy_wait(1000);
+        if (DWT->CYCCNT != a) {
+            break;
+        }
+        CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+        DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+        if (n % 2000 == 0) {
+            printk("BENCH,wait,cyccnt_stopped,n=%u\n", (unsigned)n);
+        }
+        k_busy_wait(99000);
+    }
+    k_busy_wait(500000); /* let the RTT reader settle before the timed run */
+
     hz0 = core_hz(&cyc, &us);
     k_thread_create(&dvfs_th, dvfs_stack, K_THREAD_STACK_SIZEOF(dvfs_stack), dvfs_thread, NULL, NULL, NULL,
                     K_PRIO_PREEMPT(CONFIG_MAIN_THREAD_PRIORITY), 0, K_NO_WAIT);
