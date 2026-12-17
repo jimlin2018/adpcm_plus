@@ -21,3 +21,8 @@ __pycache__/
 .env
 *.key
 *.pem
+# Zephyr / firmware builds and images
+build/
+*.hex
+*.elf
+*.bin
