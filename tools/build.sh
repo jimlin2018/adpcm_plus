@@ -27,3 +27,18 @@ LF="-O2 -std=gnu11 -w -DLC3_PLUS_HR=1 -I$L/include -I$L/src"
 nice -n 19 gcc $LF -o $B/lc3_ref codec/lc3_ref.c $B/lc3src/*.c -lm
 nice -n 19 gcc $LF -DNO_LTPF -o $B/lc3_ref_noltpf codec/lc3_ref.c $B/lc3src/*.c -lm
 echo "built $B/libwgo2adpcm.so $B/lc3_ref $B/lc3_ref_noltpf"
+# diagnostic variant "hr2": 2 extra bits of predictor coefficient headroom (core FIR_FILT_SHIFT 2 -> 4).
+# The modified core copy stays in out/build/core_hr2/ (gitignored, local only).
+mkdir -p $B/core_hr2
+cp $TP/*.c $TP/*.h $B/core_hr2/
+sed -i 's|^#define FIR_FILT_SHIFT      (2)|#define FIR_FILT_SHIFT      (4)|' $B/core_hr2/adpcm_fp.c
+grep -q "^#define FIR_FILT_SHIFT      (4)" $B/core_hr2/adpcm_fp.c || { echo "hr2 patch did not apply"; exit 2; }
+nice -n 19 gcc $CF -shared -DWG_FIR_FILT_SHIFT=4 -I$B/core_hr2 -o $B/libwgo2adpcm_hr2.so \
+    codec/codec_if.c $B/core_hr2/adpcm_fp.c $B/core_hr2/il_fpmath_C_rode.c $B/core_hr2/il_fft_dsp_fp.c -lm
+echo "built $B/libwgo2adpcm_hr2.so"
+# compute profile driver (callgrind), not inlined so the profile splits per function
+nice -n 19 gcc -O2 -fno-inline -std=gnu99 -w -DTARGET_DSP=0 -g -I$TP -o $B/bench_main codec/bench_main.c \
+    $TP/adpcm_fp.c $TP/il_fpmath_C_rode.c $TP/il_fft_dsp_fp.c -lm
+nice -n 19 gcc -O2 -std=gnu99 -w -DTARGET_DSP=0 -g -I$TP -o $B/bench_main_inl codec/bench_main.c \
+    $TP/adpcm_fp.c $TP/il_fpmath_C_rode.c $TP/il_fft_dsp_fp.c -lm
+echo "built $B/bench_main $B/bench_main_inl"

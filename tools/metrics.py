@@ -73,10 +73,15 @@ def squeal(x, y, nfft=512, hop=120, excess_db=10.0, peak_db=10.0, floor_db=-70.0
     PX = db((2 * np.abs(X)) ** 2 + 1e-20)  # scipy stft divides by sum(win): 2|Z| = sine amplitude
     PY = db((2 * np.abs(Y)) ** 2 + 1e-20)
     # local median of the output spectrum
-    from scipy.ndimage import median_filter, maximum_filter1d
-    med = median_filter(PY, size=(33, 1), mode="nearest")
+    from scipy.ndimage import maximum_filter1d
     PXs = maximum_filter1d(PX, 5, axis=0)  # input max over +-2 bins (allow small pitch offsets)
-    flag = (PY - PXs > excess_db) & (PY - med > peak_db) & (PY > floor_db)
+    cand = (PY - PXs > excess_db) & (PY > floor_db)
+    flag = np.zeros_like(cand)
+    ii, jj = np.nonzero(cand)
+    if len(ii):  # local median of the output spectrum (+-16 bins, edge-replicated) only where needed
+        pad = np.pad(PY, ((16, 16), (0, 0)), mode="edge")
+        win = np.stack([pad[ii + d, jj] for d in range(33)], axis=0)
+        flag[ii, jj] = PY[ii, jj] - np.median(win, axis=0) > peak_db
     flag[:3] = False  # ignore DC region
     # events: per frame keep the strongest flagged bin, chain frames where the bin moves <= 2
     events = []

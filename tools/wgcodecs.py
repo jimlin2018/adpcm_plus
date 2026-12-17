@@ -19,16 +19,17 @@ ROOT = Path(__file__).resolve().parents[1]
 B = ROOT / "out/build"
 PKT = 120
 PKT_MAX = 76
-_lib = None
+_libs: dict = {}
+LIBNAME = "libwgo2adpcm.so"      # "libwgo2adpcm_hr2.so": 2 extra bits coefficient headroom (diagnosis)
+VP = C.c_void_p
+TRACE_DT = np.dtype([("env", "<f4", PKT), ("idx", "<i2", PKT), ("pred", "<f4", PKT), ("shadow", "<f4", PKT),
+                     ("qer", "<f4", PKT), ("dec", "<f4", PKT), ("cmax", "<f4", PKT), ("boundary", "u1", PKT)])
 
 
-LIBNAME = "libwgo2adpcm.so"
-
-
-def lib():
-    global _lib
-    if _lib is None:
-        L = C.CDLL(str(B / LIBNAME))
+def lib(name: str | None = None):
+    name = name or LIBNAME
+    if name not in _libs:
+        L = C.CDLL(str(B / name))
         L.wg_new.restype = C.c_void_p
         L.wg_new.argtypes = [C.c_int, C.c_int]
         for f in ("wg_free", "wg_force_reset"):
@@ -42,19 +43,32 @@ def lib():
         L.wg_get_kint.argtypes = [C.c_void_p, C.c_void_p]
         L.wg_get_updates.argtypes = [C.c_void_p, C.c_void_p, C.c_int, C.POINTER(C.c_int)]
         L.wg_state.argtypes = [C.c_void_p, C.POINTER(C.c_int32), C.POINTER(C.c_int32)]
-        _lib = L
-    return _lib
+        if hasattr(L, "wg_set_param"):
+            L.wg_set_param.argtypes = [VP, C.c_int, C.c_int]
+            L.wg_set_trace.argtypes = [VP, C.c_int]
+            L.wg_get_trace.argtypes = [VP, VP]
+            L.wg_run_fw.argtypes = [C.c_int, VP, C.c_int, VP, VP, C.c_int, VP, VP, VP, VP]
+            L.wg_bench.argtypes = [C.c_int, VP, C.c_int] + [C.POINTER(C.c_double)] * 3 + [C.POINTER(C.c_int)]
+            assert L.wg_trace_bytes() == TRACE_DT.itemsize, "trace struct layout mismatch"
+        _libs[name] = L
+    return _libs[name]
 
 
 class WGO2:
     """One encoder or decoder instance. enc_packet(in[120]) -> bytes; dec_packet(bytes or None) -> out[120]."""
 
-    def __init__(self, nbits: int = 4, qsync_every_packet: bool = True, log: bool = False):
-        self.L = lib()
+    def __init__(self, nbits: int = 4, qsync_every_packet: bool = True, log: bool = False,
+                 libname: str | None = None, params: dict | None = None, trace: bool = False):
+        self.L = lib(libname)
         self.h = self.L.wg_new(nbits, int(qsync_every_packet))
         if not self.h:
             raise RuntimeError(f"wg_new({nbits}) failed")
+        for k, v in (params or {}).items():
+            if self.L.wg_set_param(self.h, {"nframes": 1, "alpha_filt": 2, "noiseshape_on": 3}[k], int(v)) != 0:
+                raise ValueError(f"param {k}={v}")
         self.L.wg_set_log(self.h, int(log))
+        self.L.wg_set_trace(self.h, int(trace)) if trace else None
+        self._tr = np.zeros(1, TRACE_DT)
         self.nbytes = self.L.wg_packet_bytes(self.h)
         self._i = np.zeros(PKT, np.int32)
         self._o = np.zeros(PKT, np.int32)
@@ -89,6 +103,10 @@ class WGO2:
         e = C.c_int(0)
         n = self.L.wg_get_updates(self.h, buf.ctypes.data, len(buf), C.byref(e))
         return buf[:n].copy(), e.value
+
+    def trace(self) -> np.ndarray:
+        self.L.wg_get_trace(self.h, self._tr.ctypes.data)
+        return self._tr[0].copy()
 
     def force_reset(self):
         self.L.wg_force_reset(self.h)
@@ -139,6 +157,60 @@ def wgo2(x: np.ndarray, nbits: int, loss: np.ndarray | None = None, log: bool = 
         ud, ed = dec.updates()
         out.update(k_enc=ke[:n], k_dec=kd[:n], overload=ov, upd_enc=ue, upd_dec=ud, upd_err=(ee, ed))
     return out
+
+
+def wgo2_trace(x: np.ndarray, nbits: int, libname: str | None = None, params: dict | None = None) -> dict:
+    """Lossless packet-interface run with the per-sample encoder trace (env, idx, pred, shadow, qer, dec, cmax,
+    boundary) and per-sample max|k|. y is the decoder output (includes the noiseshape post filter if on)."""
+    n = len(x)
+    npk = -(-n // PKT)
+    xq = to_q31(np.pad(x, (0, npk * PKT - n)))
+    enc = WGO2(nbits, True, True, libname, params, trace=True)
+    dec = WGO2(nbits, True, False, libname, params)
+    y = np.zeros(npk * PKT, np.int32)
+    tr = {k: np.zeros(npk * PKT, TRACE_DT[k].base) for k in TRACE_DT.names}
+    k = np.zeros(npk * PKT, np.float32)
+    for p in range(npk):
+        s = slice(p * PKT, (p + 1) * PKT)
+        b = enc.enc_packet(xq[s])
+        t = enc.trace()
+        for f in TRACE_DT.names:
+            tr[f][s] = t[f]
+        k[s], _ = enc.kint()
+        y[s] = dec.dec_packet(b)
+    out = {f: v[:n] for f, v in tr.items()}
+    out["y"] = from_q31(y)[:n]
+    out["k"] = k[:n]
+    out["upd_k"], _ = enc.updates()
+    out["coef_shift"] = enc.L.wg_coef_shift()
+    return out
+
+
+def wgo2_fw(x: np.ndarray, nbits: int, pkt_lost: np.ndarray | None = None, qs_lost: np.ndarray | None = None,
+            klog: bool = True) -> dict:
+    """Firmware-like transport (qsync every 288 samples, sent separately, may be lost). See codec_if.c wg_run_fw."""
+    L = lib()
+    n = len(x)
+    xq = to_q31(x)
+    y = np.zeros(n, np.int32); y0 = np.zeros(n, np.int32)
+    ke = np.zeros(n, np.float32) if klog else None
+    kd = np.zeros(n, np.float32) if klog else None
+    pl = None if pkt_lost is None else np.ascontiguousarray(pkt_lost, np.uint8)
+    ql = None if qs_lost is None else np.ascontiguousarray(qs_lost, np.uint8)
+    nq = L.wg_run_fw(nbits, xq.ctypes.data, n, None if pl is None else pl.ctypes.data,
+                     None if ql is None else ql.ctypes.data, 0 if ql is None else len(ql),
+                     y.ctypes.data, y0.ctypes.data, None if ke is None else ke.ctypes.data,
+                     None if kd is None else kd.ctypes.data)
+    return {"y": from_q31(y), "y0": from_q31(y0), "k_enc": ke, "k_dec": kd, "nqs": nq}
+
+
+def wgo2_bench(x: np.ndarray, nbits: int) -> dict:
+    L = lib()
+    xq = to_q31(x)
+    a, b, c = C.c_double(), C.c_double(), C.c_double()
+    nu = C.c_int()
+    L.wg_bench(nbits, xq.ctypes.data, len(xq), C.byref(a), C.byref(b), C.byref(c), C.byref(nu))
+    return {"ns_enc": a.value, "ns_dec": b.value, "ns_upd": c.value, "n_upd": nu.value}
 
 
 # ---------------- LC3 references ----------------

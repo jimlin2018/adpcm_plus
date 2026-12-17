@@ -52,7 +52,7 @@ Reference configurations: LC3plus 128 kbps 2.5 ms with LTPF off (40 B per frame)
 
 ### 3. ViSQOL (optional metric)
 
-- **Upstream:** https://github.com/google/visqol, licence Apache-2.0. It is built with bazel under `out/` (see docs/adpcm_stage0.md for the commit and the steps).
+- **Upstream:** https://github.com/google/visqol, licence Apache-2.0, commit `a1598b143e73441b19d7ca054f55cd8f920565bf`. Built with bazel 5.3.2 (via bazelisk) under `out/visqol/` (`bazel build //:visqol -c opt`); copy `bazel-bin/visqol` and `model/` into `out/visqol/bin/`.
 
 ### 4. Data (`data/`, only for `tools/make_set.py`)
 
@@ -76,6 +76,13 @@ python3 tools/make_set.py out/stage0/material    # 48 kHz material, test / train
 python3 -I tools/run_stage0.py out/stage0/material out/stage0/run2
 python3 -I tools/stage0_extra.py out/stage0/material out/stage0/extra1
 python3 -I tools/summarize.py out/stage0/run2 out/stage0/extra1
+# round 2 (diagnosis)
+python3 -I tools/diag_boo.py out/stage0r2/boo                # sweep noise, per 2 ms, diagnostic variants
+python3 -I tools/diag_squeal.py out/stage0r2/squeal          # sweep + loss / qsync-loss squeal search
+python3 -I tools/visqol_scores.py out/stage0/run2            # needs out/visqol/bin (see docs)
+python3 -I tools/make_pack.py out/stage0/run2 out/adpcm_stage0_r2_listen.zip
+python3 -I tools/summarize_r2.py out/stage0r2/boo out/stage0r2/squeal out/stage0/run2
+valgrind --tool=callgrind out/build/bench_main 4 <q31 int32 file>   # compute profile
 ```
 
 Every script refuses to write into an output directory that already exists.
