@@ -3,12 +3,16 @@
 #   libwgo2adpcm.so   WGO2 ADPCM core (third_party/adpcm_core/, confidential, see README) + codec/codec_if.c
 #   lc3_ref           liblc3 reference codec, LTPF as the encoder decides
 #   lc3_ref_noltpf    same, encoder disables LTPF every frame
+#   libref.so         our own float reference ADPCM (codec_ref/, no third-party code), built first
 # The .so contains the confidential core: never copy it into a tracked path.
 set -e
 cd "$(dirname "$0")/.."
 TP=third_party/adpcm_core
 B=out/build
 mkdir -p "$B"
+nice -n 19 gcc -O2 -fPIC -shared -std=gnu99 -Wall -ffp-contract=off -o $B/libref.so codec_ref/ref_core.c -lm
+nice -n 19 gcc -O2 -fPIC -shared -std=gnu99 -Wall -ffp-contract=off -o $B/libfwd.so codec_ref/fwd_core.c -lm
+echo "built $B/libref.so $B/libfwd.so"
 [ -f third_party/liblc3/src/lc3.c ] || { echo "missing third_party/liblc3 (see README)"; exit 2; }
 for f in adpcm_fp.c il_fpmath_C_rode.c il_fft_dsp_fp.c; do
     [ -f "$TP/$f" ] || { echo "missing $TP/$f (copy lib/Rode_Adpcm from dsp_wgo2 @ 3fbbd51, see README)"; exit 2; }

@@ -2,10 +2,12 @@
 
 5 bit / 48 kHz ADPCM for the PodMic Air TX (LM20): 240 kbps, zero algorithmic delay, one packet per 2.5 ms
 (120 samples), 5 bit in both directions. This repo holds the evaluation harness: the packet interface,
-the metrics, the material-set generator, reference codecs and the reports. It holds no codec core.
+the metrics, the material-set generator, reference codecs, the reports, and our OWN codec (clean room: no
+third-party codec code, tables or constants; `codec_ref/` floating-point reference models, `kernels/` fixed point).
 
 - Stage 0 (offline baselines and diagnosis): [docs/adpcm_stage0.md](docs/adpcm_stage0.md)
-- Stage 1 (algorithm changes) waits for the subsidiary's design, or for a decision on 2026-12-31.
+- Own ADPCM step 1 (float reference: backward and forward-adaptive, G.726 mechanisms, open-source baselines):
+  [docs/adpcm_own_step1.md](docs/adpcm_own_step1.md)
 
 ## Layout
 
@@ -13,6 +15,8 @@ the metrics, the material-set generator, reference codecs and the reports. It ho
 |---|---|---|
 | `codec/codec_if.c` | packet interface `enc_packet(in[120], out[76])` / `dec_packet(in[76] or NULL, out[120])` with a 1 B header (bit 7 = reset flag, bit 0-6 = qsync), plus instrumentation (step-down max \|k\|, overload) | yes |
 | `codec/lc3_ref.c` | liblc3 driver for the LC3plus reference baselines | yes |
+| `codec_ref/ref_core.c`, `codec_ref/fwd_core.c` | own float reference codecs: backward block-LPC (76 B) and forward-adaptive (81 B) | yes |
+| `codec/bl_g723.c`, `codec/bl_xq.c`, `codec/bl_qoa.c` | our drivers for the third-party ADPCM baselines (section 5) | yes |
 | `tools/` | `build.sh`, Python ctypes wrapper (`wgcodecs.py`), metrics, material set, run scripts | yes |
 | `docs/` | reports | yes |
 | `third_party/adpcm_core/` | WGO2 ADPCM core (confidential) | **no**, local only |
@@ -54,6 +58,26 @@ Reference configurations: LC3plus 128 kbps 2.5 ms with LTPF off (40 B per frame)
 
 - **Upstream:** https://github.com/google/visqol, licence Apache-2.0, commit `a1598b143e73441b19d7ca054f55cd8f920565bf`. Built with bazel 5.3.2 (via bazelisk) under `out/visqol/` (`bazel build //:visqol -c opt`); copy `bazel-bin/visqol` and `model/` into `out/visqol/bin/`.
 
+### 5. Third-party ADPCM baselines (reference only, not in the repo)
+
+`tools/bl_build.sh` builds three public ADPCM-family codecs from `third_party/` (gitignored), wrapped by our
+drivers `codec/bl_g723.c`, `codec/bl_xq.c` and `codec/bl_qoa.c`; `tools/bl_eval.py CODEC OUT_DIR` runs the
+ref_eval tests on them (CODEC is a key of `tools/bl_codecs.py` CODECS). All run at 48 kHz mono with
+120-sample packets. No LGPL/GPL code (spandsp, FFmpeg, sox, ITU-T STL) is used.
+- **Sun G.723 40 kbit/s** (CCITT reference, Sun Microsystems, "provided for unrestricted use"). The original
+  ccitt-adpcm.tar.Z is no longer online. Put the ANSI files from the LLVM test-suite commit
+  `982c5f7abc2a257d7869fa4ae6f1d2216efba63e` (`MultiSource/Benchmarks/mediabench/g721/g721encode/`: g72x.c,
+  g72x.h, g711.c, g721.c, g723_24.c, g723_40.c, encode.c) in `third_party/g72x_sun/`. They are identical to the
+  K&R copy in Debian rplay 3.3.2 `adpcm/` apart from the K&R conversion. 75 B per packet, no header.
+- **adpcm-xq** (https://github.com/dbry/adpcm-xq, BSD-3-Clause, commit `2000733c6d92d73c10ddae3ae80232e173d565c8`)
+  in `third_party/adpcm_xq/`: IMA ADPCM 4 / 5 bit, look-ahead 3 / 8, dynamic noise shaping; each 120-sample
+  block self-contained: 64 B (4 bit) or 80 B (5 bit).
+- **QOA** (https://github.com/phoboslab/qoa, MIT, commit `e01e0657aa2759c920c13515b98aec67c712168a`) in
+  `third_party/qoa/`, native 5120-sample frames or 120-sample frames. QOA-5bit is a patched copy
+  `out/build/bl/qoa5.h` made by `tools/bl_qoa5_patch.py` (5-bit residuals, not bitstream compatible).
+
+These are baselines for comparison only and are never shipped.
+
 ### 4. Data (`data/`, only for `tools/make_set.py`)
 
 Allowed sources only: RØDE own recordings, PD/CC0, generated signals, and VCTK. No DEMAND.
@@ -83,6 +107,15 @@ python3 -I tools/visqol_scores.py out/stage0/run2            # needs out/visqol/
 python3 -I tools/make_pack.py out/stage0/run2 out/adpcm_stage0_r2_listen.zip
 python3 -I tools/summarize_r2.py out/stage0r2/boo out/stage0r2/squeal out/stage0/run2
 valgrind --tool=callgrind out/build/bench_main 4 <q31 int32 file>   # compute profile
+# own ADPCM step 1 (tools/build.sh also builds out/build/libref.so and libfwd.so)
+python3 -I tools/fwd_codec.py train out/stage0/material out/ref/fwd_o12.json order=12
+python3 -I tools/fwd_lsf_exp.py out/ref/fwd_o12.json out/ref/fwd_o12           # LSF predictor variants
+python3 -I tools/ref_eval.py PARAMS.json OUT_DIR --codec fwd                    # criteria a-d + c2
+python3 -I tools/ref_train.py out/stage0/material out/ref/train_o16.json        # backward model
+python3 -I tools/ref_eval.py out/ref/train_o16.json OUT_DIR                     # backward a-d
+tools/bl_build.sh && python3 -I tools/bl_eval.py xq5_d3 out/bl/xq5_d3          # baselines
+python3 -I tools/summ_eval.py NAME=OUT_DIR ...                                  # one summary row per eval
+python3 -I tools/make_blind_pack.py OWN_EVAL_DIR ZIP KEY_FILE                   # key stays outside the zip
 ```
 
 Every script refuses to write into an output directory that already exists.
