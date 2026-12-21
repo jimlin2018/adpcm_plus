@@ -28,7 +28,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PKT 120
+#ifndef PKT
+#define PKT 120            /* samples per packet (frame format v2: -DPKT=144) */
+#endif
+#ifndef FLAG_BITS
+#define FLAG_BITS 1          /* header flag bit; v2 (-DFLAG_BITS=0): none, every packet intra */
+#endif
 #define NMAX 24
 #define LSFQ 64     /* max levels per LSF coefficient table (6 bit) */
 #define SUBMAX 6
@@ -231,7 +236,7 @@ static uint32_t getb(bits_t *r, int n) { uint32_t v = 0; for (int i = 0; i < n; 
 
 static int nsf(const fp_par_t *P) { return PKT / P->sf_len; }
 static int lsf_total(const fp_par_t *P) { int t = 0; for (int i = 0; i < P->order; i++) t += P->lsf_bits[i]; return t; }
-int fp_packet_bytes(const fp_par_t *P) { return (1 + nsf(P) * P->sf_bits + lsf_total(P) + 5 * PKT + 7) / 8; }
+int fp_packet_bytes(const fp_par_t *P) { return (FLAG_BITS + nsf(P) * P->sf_bits + lsf_total(P) + 5 * PKT + 7) / 8; }
 int fp_par_bytes(void) { return (int)sizeof(fp_par_t); }
 
 /* ------------------------------------------------------------------ shared pieces */
@@ -322,7 +327,7 @@ static void fine(const fp_par_t *P, syn_t *s, int mag, double sfq)
 void *fp_new(const fp_par_t *par, int is_enc)
 {
     fp_t *h = calloc(1, sizeof(fp_t));
-    if (!h || par->order > NMAX || par->order % 2 || par->nsub > SUBMAX || PKT % par->sf_len) { free(h); return NULL; }
+    if (!h || par->order > NMAX || par->order % 2 || par->nsub > SUBMAX || PKT % par->sf_len || (!FLAG_BITS && par->intra_n != 1)) { free(h); return NULL; }
     h->p = *par;
     h->is_enc = is_enc;
     syn_reset(&h->p, &h->s);
@@ -493,7 +498,7 @@ int fp_enc_packet(void *ph, const double *in, uint8_t *out)
     memset(out, 0, nb);
     bits_t w = {out, 0};
     int intra = h->reset_pending || (P->intra_n > 0 && h->n_pkt % P->intra_n == 0);
-    putb(&w, intra, 1);
+    if (FLAG_BITS) putb(&w, intra, 1);
     h->reset_pending = 0;
     double x[PKT];
     double ah = 1.0 / (1.0 + 2.0 * M_PI * P->hpf_hz / 48000.0);
@@ -646,7 +651,7 @@ int fp_dec_packet(void *ph, const uint8_t *in, double *out)
         return 1;
     }
     bits_t r = {(uint8_t *)in, 0};
-    int intra = getb(&r, 1);
+    int intra = FLAG_BITS ? (int)getb(&r, 1) : 1;
     int ns = nsf(P), sfi[SUBMAX * 4], li[NMAX];
     for (int b = 0; b < ns; b++) sfi[b] = getb(&r, P->sf_bits);
     for (int i = 0; i < p; i++) li[i] = getb(&r, P->lsf_bits[i]);

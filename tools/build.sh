@@ -12,7 +12,8 @@ B=out/build
 mkdir -p "$B"
 nice -n 19 gcc -O2 -fPIC -shared -std=gnu99 -Wall -ffp-contract=off -o $B/libref.so codec_ref/ref_core.c -lm
 nice -n 19 gcc -O2 -fPIC -shared -std=gnu99 -Wall -ffp-contract=off -o $B/libfwd.so codec_ref/fwd_core.c -lm
-echo "built $B/libref.so $B/libfwd.so"
+nice -n 19 gcc -O2 -fPIC -shared -std=gnu99 -Wall -ffp-contract=off -DPKT=144 -DFLAG_BITS=0 -o $B/libfwd144.so codec_ref/fwd_core.c -lm
+echo "built $B/libref.so $B/libfwd.so $B/libfwd144.so"
 [ -f third_party/liblc3/src/lc3.c ] || { echo "missing third_party/liblc3 (see README)"; exit 2; }
 for f in adpcm_fp.c il_fpmath_C_rode.c il_fft_dsp_fp.c; do
     [ -f "$TP/$f" ] || { echo "missing $TP/$f (copy lib/Rode_Adpcm from dsp_wgo2 @ 3fbbd51, see README)"; exit 2; }

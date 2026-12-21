@@ -16,8 +16,10 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-LIB = ROOT / "out/build/libfwd.so"
-PKT = 120
+import os
+# frame format: ADP_PKT=144 selects the v2 build (codec_ref/fwd_core.c -DPKT=144 -DFLAG_BITS=0, tools/build.sh)
+PKT = int(os.environ.get("ADP_PKT", "120"))
+LIB = ROOT / ("out/build/libfwd.so" if PKT == 120 else f"out/build/libfwd{PKT}.so")
 NMAX = 24
 LSFQ = 64
 _L = None
