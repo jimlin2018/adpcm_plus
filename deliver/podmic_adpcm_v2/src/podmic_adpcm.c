@@ -37,7 +37,7 @@
 #define ADP_PROF_MARK(k) ((void)0)
 #endif
 
-#define LIB_VERSION "podmic_adpcm 0.6.0"
+#define LIB_VERSION "podmic_adpcm 0.7.0"
 #define P ADP_ORDER
 #define N ADP_FRAME_NS
 #define NQ (ADP_ORDER + 1)        /* noise-feedback history length */
@@ -666,46 +666,46 @@ static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, in
 	return err;
 }
 
-/* autocorrelation R[0..P] of the windowed frame pair, 4 lags per pass; each lag summed in ascending i
- * (the same order as one lag at a time). 0 = silence.
+/* autocorrelation R[0..P] of the windowed frame pair (P = 12); each lag summed in ascending i (the same
+ * order as one lag at a time). wx has AC_PAD zeros in front, so every lag of a block starts at the block's
+ * first lag (the extra products are +-0 and leave the sums unchanged). Blocks of 8 and 5 lags, 4 samples
+ * per step: the lags are independent chains, each window sample is loaded once per step. 0 = silence.
  */
+#define AC_PAD 8
+#if ADP_ORDER != 12 || (2 * ADP_FRAME_NS) % 4 != 0
+#error "autocorr: written for order 12 and a window length divisible by 4"
+#endif
+#define AC_BLOCK(NAME, L)                                                         \
+	static void NAME(const float *wx, int k, float *c)                        \
+	{                                                                         \
+		float acc[L] = { 0.0f };                                          \
+                                                                                  \
+		for (int i = k; i < 2 * N; i += 4) {                              \
+			const float *u = &wx[i - k];                              \
+			float v[4], w[L + 3];                                     \
+                                                                                  \
+			_Pragma("GCC unroll 4") for (int s = 0; s < 4; s++)       \
+				v[s] = wx[i + s];                                 \
+			_Pragma("GCC unroll 16") for (int t = 0; t < L + 3; t++)  \
+				w[t] = u[t - (L - 1)];                            \
+			_Pragma("GCC unroll 4") for (int s = 0; s < 4; s++)       \
+				_Pragma("GCC unroll 8") for (int j = 0; j < L; j++) \
+					acc[j] += v[s] * w[L - 1 + s - j];        \
+		}                                                                 \
+		_Pragma("GCC unroll 8") for (int j = 0; j < L; j++)               \
+			c[j] = acc[j];                                            \
+	}
+AC_BLOCK(ac_block8, 8)
+AC_BLOCK(ac_block5, 5)
+
 static int autocorr(const float *wx, float *R)
 {
-	for (int k = 0; k <= P; k += 4) {
-		const int nk = (P + 1 - k) < 4 ? (P + 1 - k) : 4;
-		float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	float c[P + 1];
 
-		for (int i = k; i < k + nk - 1; i++) {   /* head: lags k .. i */
-			for (int j = 0; j <= i - k; j++) {
-				c[j] += wx[i] * wx[i - k - j];
-			}
-		}
-		if (nk == 4) {
-			float c0 = c[0], c1 = c[1], c2 = c[2], c3 = c[3];
-
-			for (int i = k + 3; i < 2 * N; i++) {
-				const float v = wx[i];
-				const float *u = &wx[i - k];
-
-				c0 += v * u[0];
-				c1 += v * u[-1];
-				c2 += v * u[-2];
-				c3 += v * u[-3];
-			}
-			c[0] = c0;
-			c[1] = c1;
-			c[2] = c2;
-			c[3] = c3;
-		} else {
-			for (int i = k + nk - 1; i < 2 * N; i++) {
-				for (int j = 0; j < nk; j++) {
-					c[j] += wx[i] * wx[i - k - j];
-				}
-			}
-		}
-		for (int j = 0; j < nk; j++) {
-			R[k + j] = c[j] * adp_tab.lagwin[k + j];
-		}
+	ac_block8(wx, 0, &c[0]);
+	ac_block5(wx, 8, &c[8]);
+	for (int k = 0; k <= P; k++) {
+		R[k] = c[k] * adp_tab.lagwin[k];
 	}
 	return R[0] > 0.0f;
 }
@@ -713,7 +713,7 @@ static int autocorr(const float *wx, float *R)
 void adp_encode_f32(adp_enc_t *h, const float x[ADP_FRAME_NS], uint8_t out[ADP_PKT_BYTES])
 {
 	struct encbuf w;
-	float wx[2 * N], R[P + 1] = { 0.0f }, a[P], lsf[P], lq[P];
+	float wxb[AC_PAD + 2 * N], *const wx = wxb + AC_PAD, R[P + 1] = { 0.0f }, a[P], lsf[P], lq[P];
 	int li[P], sfi[ADP_NSUB];
 	uint8_t idx[N];
 
@@ -721,6 +721,7 @@ void adp_encode_f32(adp_enc_t *h, const float x[ADP_FRAME_NS], uint8_t out[ADP_P
 	memmove(h->xin, h->xin + N, sizeof(float) * N);
 	memcpy(h->xin + N, x, sizeof(float) * N);
 	/* analysis */
+	memset(wxb, 0, sizeof(float) * AC_PAD);
 	for (int i = 0; i < 2 * N; i++) {
 		wx[i] = h->xin[i] * adp_tab.win[i];
 	}

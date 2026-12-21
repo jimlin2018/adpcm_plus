@@ -51,6 +51,9 @@ static void prof_run(void)
 	prof_run_tag("ram");
 }
 
+static int16_t xr[ADP_FRAME_NS];   /* frame input / packet copied to RAM before each timed call */
+static uint8_t pr[ADP_PKT_BYTES];
+
 void prof_run_tag(const char *tag)
 {
 	static const char *const en[] = { "win+autocorr", "levinson", "a2lsf", "nf+lsfq+lsf2a",
@@ -63,12 +66,14 @@ void prof_run_tag(const char *tag)
 	adp_pp_enc_init(&e);
 	adp_pp_dec_init(&d);
 	for (int k = 0; k < pv_npk; k++) {
+		memcpy(xr, &pv_in[k * ADP_FRAME_NS], sizeof(xr));
+		memcpy(pr, &pv_pkt[k * ADP_PKT_BYTES], sizeof(pr));
 		unsigned key = bp_irq_off();
 		uint32_t c0 = DWT->CYCCNT;
-		adp_pp_encode(&e, &pv_in[k * ADP_FRAME_NS], pkt);
+		adp_pp_encode(&e, xr, pkt);
 		uint32_t c1 = DWT->CYCCNT;
 		for (int j = 0; j < 10; j++) es[j] += pp_t[j + 1] - pp_t[j];
-		adp_pp_decode(&d, &pv_pkt[k * ADP_PKT_BYTES], out);
+		adp_pp_decode(&d, pr, out);
 		uint32_t c2 = DWT->CYCCNT;
 		bp_irq_on(key);
 		for (int j = 0; j < 3; j++) ds[j] += pp_t[21 + j] - pp_t[20 + j];
@@ -109,8 +114,11 @@ int pbench_run(void)
 		adp_ol_enc_init(&enc_ol);
 		for (int d = 0; d < 4; d++) adp_dec_init(&dec[d]);
 		for (int k = 0; k < pv_npk; k++) {
-			const int16_t *x = &pv_in[k * ADP_FRAME_NS];
-			const uint8_t *p = &pv_pkt[k * ADP_PKT_BYTES];
+			const int16_t *x = xr;
+			const uint8_t *p = pr;
+
+			memcpy(xr, &pv_in[k * ADP_FRAME_NS], sizeof(xr));
+			memcpy(pr, &pv_pkt[k * ADP_PKT_BYTES], sizeof(pr));
 			unsigned key = bp_irq_off();
 			uint32_t c0 = DWT->CYCCNT;
 			adp_encode(&enc, x, pkt);
