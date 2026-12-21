@@ -1,5 +1,7 @@
 # podmic_adpcm v0：集成说明（给射频分支 feature/podmic-air-adpcm）
 
+> 已被 deliver/podmic_adpcm_v2 取代（v0.6：帧格式 v2，144 样点；120 样点用 -DADP_FRAME_NS=120）。这个文件夹保留到 v0.5.0 为止的 120 样点版本。
+
 RØDE 自研前向自适应 ADPCM。48 kHz 单声道，每包 2.5 ms：**120 样点 → 81 B**。
 版本：`podmic_adpcm 0.1.0 tables 1`（量化表 `fwdF_o12_r2`：12 阶，γ 0.98，噪声反馈 γ1 0.75 / γ2 0.6 / tilt 0.25，无高通）。
 版权：RODE proprietary。文件夹里没有第三方代码，也没有录音（vectors/ 下都是脚本合成的信号）。

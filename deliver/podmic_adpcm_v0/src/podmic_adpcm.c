@@ -2,7 +2,7 @@
  * PodMic Air ADPCM v0: forward-adaptive ADPCM, single-precision float (podmic_adpcm.h).
  * RODE's own design (adpcm_plus step 1, float port of the double reference model).
  *
- * Packet, 81 bytes, bits LSB first within each field and each byte:
+ * Packet, 81 bytes, bits LSB first within each field and each byte (header = bytes 0..5, residual = bytes 6..80):
  *   1 bit      flag (always 1 in v0: the LSF of every packet is coded on its own; reserved)
  *   3 x 5 bit  scale factors, one per 40 samples: log2 envelope = sf_min_log2 + index x sf_step
  *   32 bit     12 LSF indices (bits per coefficient in adp_tab.lsf_bits)
@@ -31,7 +31,12 @@
 #include "podmic_adpcm.h"
 #include "podmic_adpcm_tables.h"
 
-#define LIB_VERSION "podmic_adpcm 0.1.0"
+/* optional profiling hook (target benches): ADP_PROF_MARK(k) at the start of each stage */
+#ifndef ADP_PROF_MARK
+#define ADP_PROF_MARK(k) ((void)0)
+#endif
+
+#define LIB_VERSION "podmic_adpcm 0.5.0"
 #define P ADP_ORDER
 #define N ADP_FRAME_NS
 #define NQ (ADP_ORDER + 1)        /* noise-feedback history length */
@@ -93,21 +98,23 @@ static float adp_log2(float x)
 	return (float)ex + ln * 1.44269504088896f;
 }
 
-/* cos(x), x in [0, pi] (the LSF range): Taylor to y^14 on [0, pi/2] */
+/* cos(x), x in [0, pi] (the LSF range): nearest point a = pi i / GRID of adp_tab.grid_cos, then
+ * cos(a + d) = cos a cos d - sin a sin d with |d| <= pi / (2 GRID); sin a = cos(pi/2 - a) from the same
+ * grid; cos d, sin d by short series (error < 1e-13)
+ */
 static float adp_cos(float x)
 {
-	float s = 1.0f, y = x;
+	const float GS = (float)ADP_GRID / PI_F;
+	int i = (int)(x * GS + 0.5f);
 
-	if (y > HALF_PI_F) {
-		y = PI_F - y;
-		s = -1.0f;
-	}
-	const float z = y * y;
-	const float c = 1.0f - z * (0.5f - z * (0.0416666666666667f - z * (0.00138888888888889f -
-			z * (2.48015873015873e-05f - z * (2.75573192239859e-07f - z * (2.08767569878681e-09f -
-			z * 1.14707455977297e-11f))))));
+	i = i < 0 ? 0 : (i > ADP_GRID ? ADP_GRID : i);
+	const float d = x - (float)i * (PI_F / (float)ADP_GRID), d2 = d * d;
+	const float cd = 1.0f - d2 * (0.5f - d2 * 0.0416666666666667f);
+	const float sd = d * (1.0f - d2 * 0.166666666666667f);
+	const float ca = adp_tab.grid_cos[i];
+	const float sa = adp_tab.grid_cos[i <= ADP_GRID / 2 ? ADP_GRID / 2 - i : i - ADP_GRID / 2];
 
-	return s * c;
+	return ca * cd - sa * sd;
 }
 
 /* ------------------------------------------------------------------ LPC / LSF */
@@ -157,12 +164,17 @@ static float cheb(const float *c, float x)
 }
 
 /* A -> LSF (rad, ascending). P'(z) = P(z) / (1 + z^-1), Q'(z) = Q(z) / (1 - z^-1) are symmetric of
- * order P; their roots on (0, pi) are the LSFs. Grid search on adp_tab.grid_cos, then bisection in w.
+ * order P; their roots on (0, pi) interlace (P', Q', P', ...) and are the LSFs. One pass over a coarse
+ * grid (every ADP_GRID_STEP-th point of adp_tab.grid_cos) evaluating only the polynomial whose root
+ * comes next; each sign change: ADP_BISECT bisections in w, then linear interpolation.
  * 0 ok, -1 root count wrong.
  */
+#define ADP_GRID_STEP 2
+#define ADP_BISECT 4
+
 static int a2lsf(const float *a, float *lsf)
 {
-	float A[P + 2], pp[P + 1], qq[P + 1], cp[P / 2 + 1], cq[P / 2 + 1];
+	float A[P + 2], pp[P + 1], qq[P + 1], cc[2][P / 2 + 1];
 	int n = 0;
 
 	A[0] = 1.0f;
@@ -177,50 +189,80 @@ static int a2lsf(const float *a, float *lsf)
 		pp[k] = (A[k] + A[P + 1 - k]) - pp[k - 1];
 		qq[k] = (A[k] - A[P + 1 - k]) + qq[k - 1];
 	}
-	cp[0] = pp[P / 2];
-	cq[0] = qq[P / 2];
+	cc[0][0] = pp[P / 2];
+	cc[1][0] = qq[P / 2];
 	for (int m = 1; m <= P / 2; m++) {
-		cp[m] = 2.0f * pp[P / 2 - m];
-		cq[m] = 2.0f * qq[P / 2 - m];
+		cc[0][m] = 2.0f * pp[P / 2 - m];
+		cc[1][m] = 2.0f * qq[P / 2 - m];
 	}
-	for (int pq = 0; pq < 2; pq++) {
-		const float *c = pq ? cq : cp;
-		float f0 = cheb(c, adp_tab.grid_cos[0]);
+	const float H = PI_F / (float)ADP_GRID;
+	int i0 = 0;
+	float f0 = cheb(cc[0], adp_tab.grid_cos[0]);
 
-		for (int i = 1; i <= ADP_GRID; i++) {
-			const float f1 = cheb(c, adp_tab.grid_cos[i]);
+	for (int i = ADP_GRID_STEP; i <= ADP_GRID && n < P; i += ADP_GRID_STEP) {
+		const float *c = cc[n & 1];
+		const float f1 = cheb(c, adp_tab.grid_cos[i]);
 
-			if ((f0 < 0.0f) != (f1 < 0.0f)) {
-				float lo = PI_F * (float)(i - 1) / (float)ADP_GRID, hi = PI_F * (float)i / (float)ADP_GRID;
-				float flo = f0;
+		if ((f0 < 0.0f) != (f1 < 0.0f)) {
+			float lo = H * (float)i0, hi = H * (float)i, flo = f0, fhi = f1;
 
-				for (int it = 0; it < 16; it++) {
-					const float mid = 0.5f * (lo + hi), fm = cheb(c, adp_cos(mid));
+			for (int it = 0; it < ADP_BISECT; it++) {
+				const float mid = 0.5f * (lo + hi), fm = cheb(c, adp_cos(mid));
 
-					if ((flo < 0.0f) != (fm < 0.0f)) {
-						hi = mid;
+				if ((flo < 0.0f) != (fm < 0.0f)) {
+					hi = mid;
+					fhi = fm;
+				} else {
+					lo = mid;
+					flo = fm;
+				}
+			}
+			const float r = lo + (hi - lo) * (flo / (flo - fhi));
+
+			lsf[n++] = r;
+			/* continue from the root with the other polynomial */
+			if (n < P) {
+				f0 = cheb(cc[n & 1], adp_cos(r));
+				/* the next root lies above r: restart the interval at r (w), grid point i */
+				i0 = i;
+				{
+					const float fg = cheb(cc[n & 1], adp_tab.grid_cos[i]);
+
+					if ((f0 < 0.0f) != (fg < 0.0f) && r < H * (float)i) {
+						/* the other polynomial's root is between r and grid point i */
+						float l2 = r, h2 = H * (float)i, fl2 = f0, fh2 = fg;
+
+						for (int it = 0; it < ADP_BISECT; it++) {
+							const float mid = 0.5f * (l2 + h2), fm = cheb(cc[n & 1], adp_cos(mid));
+
+							if ((fl2 < 0.0f) != (fm < 0.0f)) {
+								h2 = mid;
+								fh2 = fm;
+							} else {
+								l2 = mid;
+								fl2 = fm;
+							}
+						}
+						lsf[n++] = l2 + (h2 - l2) * (fl2 / (fl2 - fh2));
+						if (n < P) {
+							f0 = cheb(cc[n & 1], adp_tab.grid_cos[i]);
+						}
 					} else {
-						lo = mid;
-						flo = fm;
+						f0 = fg;
 					}
 				}
-				if (n < P) {
-					lsf[n] = 0.5f * (lo + hi);
-				}
-				n++;
+				continue;
 			}
-			f0 = f1;
 		}
+		i0 = i;
+		f0 = f1;
 	}
 	if (n != P) {
 		return -1;
 	}
-	for (int i = 1; i < P; i++) {   /* sort */
-		for (int j = i; j > 0 && lsf[j] < lsf[j - 1]; j--) {
-			const float t = lsf[j];
-
-			lsf[j] = lsf[j - 1];
-			lsf[j - 1] = t;
+	for (int i = 1; i < P; i++) {
+		if (!(lsf[i] > lsf[i - 1])) {
+			return -1;
 		}
 	}
 	return 0;
@@ -243,20 +285,6 @@ static inline int64_t mulq30(int64_t c, int32_t b)
 	return ph * 4 + (pl >> 30);
 }
 
-static void polymul2(int64_t *c, int *m, int32_t b1)
-{   /* c *= (1 + b1 z^-1 + z^-2), b1 Q30 */
-	int64_t t[P + 4];
-
-	memset(t, 0, sizeof(t));
-	for (int k = 0; k <= *m; k++) {
-		t[k] += c[k];
-		t[k + 1] += mulq30(c[k], b1);
-		t[k + 2] += c[k];
-	}
-	*m += 2;
-	memcpy(c, t, sizeof(int64_t) * (size_t)(*m + 1));
-}
-
 static inline int32_t q30(float v)
 {   /* |v| < 2 (|cos| < 1 for LSF in [gap, pi - gap]) */
 	const float s = v * 1073741824.0f;
@@ -264,28 +292,47 @@ static inline int32_t q30(float v)
 	return (int32_t)(s < 0.0f ? s - 0.5f : s + 0.5f);
 }
 
+/* product of the 6 factors (1 + b z^-1 + z^-2), b = -2 cos(lsf[2j + odd]): a palindromic polynomial of
+ * degree 12; only c[0..6] are kept (c[k] = c[12 - k]). In-place, top index down.
+ */
+static void lsf_poly(const float *lsf, int64_t c[P / 2 + 1])
+{
+	const int32_t b0 = q30(-2.0f * adp_cos(lsf[0]));
+
+	c[0] = (int64_t)1 << QC;
+	c[1] = (int64_t)b0 << (QC - 30);
+	c[2] = c[0];
+	for (int j = 1; j < P / 2; j++) {
+		const int32_t b = q30(-2.0f * adp_cos(lsf[2 * j]));
+		const int K = j + 1;   /* new middle index (new degree 2K) */
+
+		/* c'[K] = c[K] + b c[K-1] + c[K-2], with c[K] = c[K-2] (old degree 2K - 2) */
+		c[K] = 2 * c[K - 2] + mulq30(c[K - 1], b);
+		for (int k = K - 1; k >= 2; k--) {
+			c[k] += mulq30(c[k - 1], b) + c[k - 2];
+		}
+		c[1] += mulq30(c[0], b);
+	}
+}
+
+/* int64 -> float, the same on every IEEE platform */
+static inline float i64f(int64_t v)
+{
+	return (float)(int32_t)(v >> 32) * 4294967296.0f + (float)(uint32_t)v;
+}
+
 static void lsf2a(const float *lsf, float *a)
 {
-	int64_t Pp[P + 4] = { (int64_t)1 << QC }, Qp[P + 4] = { (int64_t)1 << QC };
-	int64_t P2[P + 4] = { 0 }, Q2[P + 4] = { 0 };
-	int mp = 0, mq = 0;
+	int64_t pc[P / 2 + 1], qc[P / 2 + 1];
 
-	for (int i = 0; i < P; i += 2) {
-		polymul2(Pp, &mp, q30(-2.0f * adp_cos(lsf[i])));
-	}
-	for (int i = 1; i < P; i += 2) {
-		polymul2(Qp, &mq, q30(-2.0f * adp_cos(lsf[i])));
-	}
-	for (int k = 0; k <= mp; k++) {
-		P2[k] += Pp[k];
-		P2[k + 1] += Pp[k];
-	}
-	for (int k = 0; k <= mq; k++) {
-		Q2[k] += Qp[k];
-		Q2[k + 1] -= Qp[k];
-	}
-	for (int k = 1; k <= P; k++) {   /* a = -(P2 + Q2) / 2, from Q48 */
-		a[k - 1] = -(float)(P2[k] + Q2[k]) * (1.0f / 562949953421312.0f);   /* 2^49 */
+	lsf_poly(lsf, pc);
+	lsf_poly(lsf + 1, qc);
+	/* P2 = P' (1 + z^-1), Q2 = Q' (1 - z^-1); a_k = -(P2_k + Q2_k) / 2, from Q48 */
+	for (int k = 1; k <= P; k++) {
+		const int64_t p1 = pc[k <= P / 2 ? k : P - k], p0 = pc[k - 1 <= P / 2 ? k - 1 : P - k + 1];
+		const int64_t q1 = qc[k <= P / 2 ? k : P - k], q0 = qc[k - 1 <= P / 2 ? k - 1 : P - k + 1];
+
+		a[k - 1] = -i64f((p1 + p0) + (q1 - q0)) * (1.0f / 562949953421312.0f);   /* 2^49 */
 	}
 }
 
@@ -313,28 +360,78 @@ static void lsf_order(float *l)
 
 /* ------------------------------------------------------------------ bits */
 
-struct bits {
-	uint8_t *b;
-	int pos;
-};
+/* Layout: header (flag, scale factors, LSF indices) = 48 bits = bytes 0..5, LSB first; residual =
+ * bytes 6..80, 8 indices of 5 bits per 5 bytes, LSB first.
+ */
+#define HDR_BYTES 6
 
-static void putb(struct bits *w, uint32_t v, int n)
+static void hdr_write(uint8_t *b, const int *sfi, const int *li)
 {
-	for (int i = 0; i < n; i++, w->pos++) {
-		if ((v >> i) & 1U) {
-			w->b[w->pos >> 3] |= (uint8_t)(1U << (w->pos & 7));
-		}
+	uint64_t v = 1U;   /* flag */
+	int pos = 1;
+
+	for (int i = 0; i < ADP_NSUB; i++, pos += 5) {
+		v |= (uint64_t)sfi[i] << pos;
+	}
+	for (int i = 0; i < P; i++) {
+		v |= (uint64_t)li[i] << pos;
+		pos += adp_tab.lsf_bits[i];
+	}
+	for (int i = 0; i < HDR_BYTES; i++) {
+		b[i] = (uint8_t)(v >> (8 * i));
 	}
 }
 
-static uint32_t getb(struct bits *r, int n)
+static void hdr_read(const uint8_t *b, int *sfi, int *li)
 {
-	uint32_t v = 0;
+	uint32_t lo = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+	const uint32_t hi = (uint32_t)b[4] | (uint32_t)b[5] << 8;
 
-	for (int i = 0; i < n; i++, r->pos++) {
-		v |= (uint32_t)((r->b[r->pos >> 3] >> (r->pos & 7)) & 1U) << i;
+	/* bits 1..15: scale factors; bits 16..47: LSF indices (32 bits = hi:lo >> 16) */
+	sfi[0] = (int)((lo >> 1) & 31U);
+	sfi[1] = (int)((lo >> 6) & 31U);
+	sfi[2] = (int)((lo >> 11) & 31U);
+	uint32_t l = (lo >> 16) | (hi << 16);
+
+	for (int i = 0; i < P; i++) {
+		const int nb = adp_tab.lsf_bits[i];
+
+		li[i] = (int)(l & ((1U << nb) - 1U));
+		l >>= nb;
 	}
-	return v;
+}
+
+static void res_write(uint8_t *b, const uint8_t *idx)
+{
+	for (int g = 0; g < N / 8; g++, b += 5, idx += 8) {
+		const uint32_t lo = (uint32_t)idx[0] | (uint32_t)idx[1] << 5 | (uint32_t)idx[2] << 10 |
+				    (uint32_t)idx[3] << 15 | (uint32_t)idx[4] << 20 | (uint32_t)idx[5] << 25 |
+				    (uint32_t)idx[6] << 30;
+		const uint32_t hi = (uint32_t)idx[6] >> 2 | (uint32_t)idx[7] << 3;
+
+		b[0] = (uint8_t)lo;
+		b[1] = (uint8_t)(lo >> 8);
+		b[2] = (uint8_t)(lo >> 16);
+		b[3] = (uint8_t)(lo >> 24);
+		b[4] = (uint8_t)hi;
+	}
+}
+
+static void res_read(const uint8_t *b, uint8_t *idx)
+{
+	for (int g = 0; g < N / 8; g++, b += 5, idx += 8) {
+		const uint32_t lo = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+		const uint32_t hi = b[4];
+
+		idx[0] = (uint8_t)(lo & 31U);
+		idx[1] = (uint8_t)((lo >> 5) & 31U);
+		idx[2] = (uint8_t)((lo >> 10) & 31U);
+		idx[3] = (uint8_t)((lo >> 15) & 31U);
+		idx[4] = (uint8_t)((lo >> 20) & 31U);
+		idx[5] = (uint8_t)((lo >> 25) & 31U);
+		idx[6] = (uint8_t)(((lo >> 30) | (hi << 2)) & 31U);
+		idx[7] = (uint8_t)(hi >> 3);
+	}
 }
 
 /* ------------------------------------------------------------------ shared pieces */
@@ -375,53 +472,56 @@ static void lsf_dequant(const int *idx, float *lsf)
 static inline int quant(float u, int *mag)
 {
 	const float au = u < 0.0f ? -u : u;
-	int lo = 0, hi = 15;
+	const float *t = adp_tab.thr;
+	int m = au >= t[7] ? 8 : 0;   /* 4 compares: thresholds ascending, 16 levels */
 
-	while (lo < hi) {
-		const int mid = (lo + hi) / 2;
-
-		if (au >= adp_tab.thr[mid]) {
-			lo = mid + 1;
-		} else {
-			hi = mid;
-		}
-	}
-	*mag = lo;
-	return ((u < 0.0f) << 4) | lo;
+	m += au >= t[m + 3] ? 4 : 0;
+	m += au >= t[m + 1] ? 2 : 0;
+	m += au >= t[m] ? 1 : 0;
+	*mag = m;
+	return ((u < 0.0f) << 4) | m;
 }
 
-static inline float pred(const struct adp_syn *s, const float *a)
-{
-	const float *h = &s->hb[s->hi];
-	float acc = 0.0f;
+/* 12-tap prediction sum a[0] y[-1] + ... + a[11] y[-12], in this order (same bits on every platform) */
+#define PRED12(A, Y) (((((((((((((0.0f + (A)[0] * (Y)[-1]) + (A)[1] * (Y)[-2]) + (A)[2] * (Y)[-3]) + \
+	(A)[3] * (Y)[-4]) + (A)[4] * (Y)[-5]) + (A)[5] * (Y)[-6]) + (A)[6] * (Y)[-7]) + (A)[7] * (Y)[-8]) + \
+	(A)[8] * (Y)[-9]) + (A)[9] * (Y)[-10]) + (A)[10] * (Y)[-11]) + (A)[11] * (Y)[-12]))
 
-	for (int k = 0; k < P; k++) {
-		acc += a[k] * h[k];
-	}
-	return acc;
-}
-
-static inline void push(struct adp_syn *s, float v)
-{
-	s->hi = (uint8_t)(s->hi == 0 ? P - 1 : s->hi - 1);
-	s->hb[s->hi] = v;
-	s->hb[s->hi + P] = v;
-}
-
-static inline void fine(struct adp_syn *s, int mag, float sfq)
-{
-	s->e += adp_tab.jay[mag];
-	if (s->e > sfq + adp_tab.fine_clamp) {
-		s->e = sfq + adp_tab.fine_clamp;
-	}
-	if (s->e < sfq - adp_tab.fine_clamp) {
-		s->e = sfq - adp_tab.fine_clamp;
-	}
-}
+#if ADP_ORDER != 12
+#error "PRED12 is written for order 12"
+#endif
 
 static inline float clamp2(float v)
 {
 	return v > 2.0f ? 2.0f : (v < -2.0f ? -2.0f : v);
+}
+
+#if ADP_SF_LEN * ADP_NSUB != ADP_FRAME_NS
+#error "one scale-factor block per LPC subblock assumed"
+#endif
+
+/* envelope = 2^sfq x 2^(ej / 100), ej = in-block offset (integer, clamped to +-fine_clamp_i) */
+static inline int fine_step(int ej, int mag)
+{
+	const int j = ej + adp_tab.jay_i[mag], c = adp_tab.fine_clamp_i;
+
+	return j > c ? c : (j < -c ? -c : j);
+}
+
+static inline float sf_log2(int q)
+{
+	return adp_tab.sf_min_log2 + (float)q * adp_tab.sf_step;
+}
+
+/* concealment: n samples of y[0..n-1] = clamp(prediction with alast); y[-P..-1] valid */
+static void conceal_run(const float *a, float *y, int n)
+{
+	float al[P];
+
+	memcpy(al, a, sizeof(al));
+	for (int i = 0; i < n; i++) {
+		y[i] = clamp2(PRED12(al, &y[i]));
+	}
 }
 
 /* ------------------------------------------------------------------ encoder */
@@ -437,121 +537,143 @@ void adp_enc_reset(adp_enc_t *h)
 	adp_enc_init(h);
 }
 
-/* encoder state the scale-factor search clones */
-struct encst {
-	struct adp_syn s;
-	float qb[2 * NQ], eb[2 * NQ];
-	uint8_t qi;
+/* per-packet working buffers: history (P or NQ samples) followed by the packet's samples */
+struct encbuf {
+	float y[P + N];          /* reconstruction */
+	float q[NQ + N];         /* noise-feedback state eps - fb */
+	float e[NQ + N];         /* noise-feedback state eps */
+	float nb[P], nk[NQ];     /* feedback coefficients, nb[k-1] / nk[k-1] for lag k */
 };
 
-static void nf_design(adp_enc_t *h, const float *a)
+static void nf_design(struct encbuf *w, const float *a)
 {
-	float c1[P + 2];
+	float c1[P + 1];
 
-	memset(h->nb, 0, sizeof(h->nb));
-	memset(h->nk, 0, sizeof(h->nk));
-	memset(c1, 0, sizeof(c1));
 	c1[0] = 1.0f;
 	for (int k = 1; k <= P; k++) {
-		h->nb[k] = -a[k - 1] * adp_tab.nf_g2_pow[k - 1];
+		w->nb[k - 1] = -a[k - 1] * adp_tab.nf_g2_pow[k - 1];
 		c1[k] = -a[k - 1] * adp_tab.nf_g1_pow[k - 1];
 	}
 	for (int k = 1; k <= P + 1; k++) {
-		h->nk[k] = (k <= P ? c1[k] : 0.0f) - adp_tab.nf_tilt * c1[k - 1];
+		w->nk[k - 1] = (k <= P ? c1[k] : 0.0f) - adp_tab.nf_tilt * c1[k - 1];
 	}
 }
 
-/* code scale-factor block b with scale index qq; returns sum (d - dq)^2 (the weighted error) */
-static float enc_sub(const adp_enc_t *h, struct encst *st, const float *x, int b, int qq, uint8_t *idx)
+/* code scale-factor block b (samples b x SF_LEN ...) with scale index qq; reads the buffers before the
+ * block, writes the block's part; returns sum (d - dq)^2
+ */
+static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, int qq, uint8_t *idx)
 {
-	const float sfq = adp_tab.sf_min_log2 + (float)qq * adp_tab.sf_step;
+	const float g = adp_exp2(sf_log2(qq)), gi = adp_exp2(-sf_log2(qq));
+	const int n_0 = b * ADP_SF_LEN;
+	float al[P], nb[P], nk[NQ];
 	float err = 0.0f;
+	int ej = 0;
 
-	st->s.e = sfq;
+	memcpy(al, a, sizeof(al));
+	memcpy(nb, w->nb, sizeof(nb));
+	memcpy(nk, w->nk, sizeof(nk));
 	for (int i = 0; i < ADP_SF_LEN; i++) {
-		const int n0 = b * ADP_SF_LEN + i;
-		const float *a = st->s.a[n0 * ADP_NSUB / N];
-		const float env = adp_exp2(st->s.e);
-		const float pr = pred(&st->s, a);
-		const float *qh = &st->qb[st->qi], *eh = &st->eb[st->qi];
+		const int n0 = n_0 + i;
+		float *y = &w->y[P + n0], *q = &w->q[NQ + n0], *e = &w->e[NQ + n0];
+		const float env = g * adp_tab.env_tab[ej + ADP_ENV_J];
+		const float inv = gi * adp_tab.inv_tab[ej + ADP_ENV_J];
+		const float pr = PRED12(al, y);
 		float fb = 0.0f;
 
-		for (int k = 1; k <= P; k++) {
-			fb += h->nb[k] * qh[k - 1];
-		}
-		for (int k = 1; k <= P + 1; k++) {
-			fb -= h->nk[k] * eh[k - 1];
-		}
+		fb += nb[0] * q[-1]; fb += nb[1] * q[-2]; fb += nb[2] * q[-3]; fb += nb[3] * q[-4];
+		fb += nb[4] * q[-5]; fb += nb[5] * q[-6]; fb += nb[6] * q[-7]; fb += nb[7] * q[-8];
+		fb += nb[8] * q[-9]; fb += nb[9] * q[-10]; fb += nb[10] * q[-11]; fb += nb[11] * q[-12];
+		fb -= nk[0] * e[-1]; fb -= nk[1] * e[-2]; fb -= nk[2] * e[-3]; fb -= nk[3] * e[-4];
+		fb -= nk[4] * e[-5]; fb -= nk[5] * e[-6]; fb -= nk[6] * e[-7]; fb -= nk[7] * e[-8];
+		fb -= nk[8] * e[-9]; fb -= nk[9] * e[-10]; fb -= nk[10] * e[-11]; fb -= nk[11] * e[-12];
+		fb -= nk[12] * e[-13];
 		const float d = x[n0] - pr - fb;
 		int mag;
-		const int id = quant(d / env, &mag);
+		const int id = quant(d * inv, &mag);
 		const float dq = ((id & 16) ? -adp_tab.lev[mag] : adp_tab.lev[mag]) * env;
 
 		err += (d - dq) * (d - dq);
 		const float v = clamp2(pr + dq);
 		const float eps = x[n0] - v;
 
-		st->qi = (uint8_t)(st->qi == 0 ? NQ - 1 : st->qi - 1);
-		st->qb[st->qi] = eps - fb;
-		st->qb[st->qi + NQ] = eps - fb;
-		st->eb[st->qi] = eps;
-		st->eb[st->qi + NQ] = eps;
+		q[0] = eps - fb;
+		e[0] = eps;
+		y[0] = v;
 		if (idx != NULL) {
 			idx[n0] = (uint8_t)id;
 		}
-		push(&st->s, v);
-		fine(&st->s, mag, sfq);
+		ej = fine_step(ej, mag);
 	}
 	return err;
 }
 
-static void st_load(struct encst *st, const adp_enc_t *h)
-{
-	st->s = h->s;
-	memcpy(st->qb, h->qb, sizeof(st->qb));
-	memcpy(st->eb, h->eb, sizeof(st->eb));
-	st->qi = h->qi;
-}
-
 void adp_encode_f32(adp_enc_t *h, const float x[ADP_FRAME_NS], uint8_t out[ADP_PKT_BYTES])
 {
-	struct bits w = { out, 0 };
+	struct encbuf w;
 	float wx[2 * N], R[P + 1], a[P], lsf[P], lq[P];
 	int li[P], sfi[ADP_NSUB];
 	uint8_t idx[N];
 
-	memset(out, 0, ADP_PKT_BYTES);
-	putb(&w, 1U, 1);   /* v0: every packet's LSF coded on its own */
-
+	ADP_PROF_MARK(0);
 	memmove(h->xin, h->xin + N, sizeof(float) * N);
 	memcpy(h->xin + N, x, sizeof(float) * N);
 	/* analysis */
 	for (int i = 0; i < 2 * N; i++) {
 		wx[i] = h->xin[i] * adp_tab.win[i];
 	}
-	for (int k = 0; k <= P; k++) {
-		float acc = 0.0f;
+	/* autocorrelation, 4 lags per pass; each lag summed in ascending i (same order as one lag at a time) */
+	for (int k = 0; k <= P; k += 4) {
+		const int nk = (P + 1 - k) < 4 ? (P + 1 - k) : 4;
+		float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
-		for (int i = k; i < 2 * N; i++) {
-			acc += wx[i] * wx[i - k];
+		for (int i = k; i < k + nk - 1 && i < 2 * N; i++) {   /* head: lags k .. i */
+			for (int j = 0; j <= i - k; j++) {
+				c[j] += wx[i] * wx[i - k - j];
+			}
 		}
-		R[k] = acc * adp_tab.lagwin[k];
+		if (nk == 4) {
+			float c0 = c[0], c1 = c[1], c2 = c[2], c3 = c[3];
+
+			for (int i = k + 3; i < 2 * N; i++) {
+				const float v = wx[i];
+				const float *u = &wx[i - k];
+
+				c0 += v * u[0];
+				c1 += v * u[-1];
+				c2 += v * u[-2];
+				c3 += v * u[-3];
+			}
+			c[0] = c0; c[1] = c1; c[2] = c2; c[3] = c3;
+		} else {
+			for (int i = k + nk - 1; i < 2 * N; i++) {
+				for (int j = 0; j < nk; j++) {
+					c[j] += wx[i] * wx[i - k - j];
+				}
+			}
+		}
+		for (int j = 0; j < nk; j++) {
+			R[k + j] = c[j] * adp_tab.lagwin[k + j];
+		}
 	}
 	R[0] *= adp_tab.wnc;
+	ADP_PROF_MARK(1);   /* window + autocorrelation done */
 	int ok = R[0] > 1e-14f && levinson(R, a) == 0;
 
 	if (ok) {
 		for (int k = 0; k < P; k++) {
 			a[k] *= adp_tab.gamma_pow[k];
 		}
+		ADP_PROF_MARK(2);   /* Levinson done */
 		ok = a2lsf(a, lsf) == 0;
 	}
+	ADP_PROF_MARK(3);   /* A -> LSF done */
 	if (!ok) {
 		h->lsf_fail++;
 		memcpy(lsf, h->s.lsf_prev, sizeof(lsf));
 		lsf2a(lsf, a);
 	}
-	nf_design(h, a);
+	nf_design(&w, a);
 	/* LSF: nearest level per coefficient around the mean */
 	for (int i = 0; i < P; i++) {
 		const float r = lsf[i] - adp_tab.lsf_mean[i];
@@ -571,28 +693,31 @@ void adp_encode_f32(adp_enc_t *h, const float x[ADP_FRAME_NS], uint8_t out[ADP_P
 	}
 	lsf_dequant(li, lq);
 	lsf_apply(&h->s, lq);
+	ADP_PROF_MARK(4);   /* NF design, LSF quantisation, interpolation, LSF -> A done */
+	memcpy(w.y, h->s.y, sizeof(h->s.y));
+	memcpy(w.q, h->qh, sizeof(h->qh));
+	memcpy(w.e, h->eh, sizeof(h->eh));
 	/* scale factors and residual per block */
 	for (int b = 0; b < ADP_NSUB; b++) {
-		const float *xb = x + b * ADP_SF_LEN;
-		const float *ab = h->s.a[(b * ADP_SF_LEN) * ADP_NSUB / N];
+		const float *xb = h->xin + N + b * ADP_SF_LEN;   /* xb[-1 ..] = earlier input */
+		const float *ab = h->s.a[b];
 		float acc = 0.0f;   /* open loop: residual of the input through A */
 
 		for (int i = 0; i < ADP_SF_LEN; i++) {
 			float r = xb[i];
+			const float *u = &xb[i];
 
-			for (int k = 0; k < P; k++) {
-				const int t = i - 1 - k;
-
-				r -= ab[k] * (t >= 0 ? xb[t] : h->xh[-t - 1]);
-			}
+			r -= ab[0] * u[-1]; r -= ab[1] * u[-2]; r -= ab[2] * u[-3]; r -= ab[3] * u[-4];
+			r -= ab[4] * u[-5]; r -= ab[5] * u[-6]; r -= ab[6] * u[-7]; r -= ab[7] * u[-8];
+			r -= ab[8] * u[-9]; r -= ab[9] * u[-10]; r -= ab[10] * u[-11]; r -= ab[11] * u[-12];
 			acc += r * r;
 		}
 		const float el = 0.5f * adp_log2(acc / (float)ADP_SF_LEN + 1e-20f) + adp_tab.sf_bias;
 		int q0 = ifloor((el - adp_tab.sf_min_log2) / adp_tab.sf_step + 0.5f);
 
 		q0 = q0 < 0 ? 0 : (q0 > 31 ? 31 : q0);
+		ADP_PROF_MARK(5 + 2 * b);   /* open-loop scale factor of block b done */
 		int best = q0;
-		struct encst st;
 
 #if ADP_SF_SEARCH > 0
 		float be = 3.0e38f;
@@ -601,8 +726,7 @@ void adp_encode_f32(adp_enc_t *h, const float x[ADP_FRAME_NS], uint8_t out[ADP_P
 			if (q < 0 || q > 31) {
 				continue;
 			}
-			st_load(&st, h);
-			const float e = enc_sub(h, &st, x, b, q, NULL);
+			const float e = enc_sub(&w, ab, x, b, q, NULL);
 
 			if (e < be) {
 				be = e;
@@ -611,27 +735,16 @@ void adp_encode_f32(adp_enc_t *h, const float x[ADP_FRAME_NS], uint8_t out[ADP_P
 		}
 #endif
 		sfi[b] = best;
-		st_load(&st, h);
-		(void)enc_sub(h, &st, x, b, best, idx);
-		h->s = st.s;
-		memcpy(h->qb, st.qb, sizeof(h->qb));
-		memcpy(h->eb, st.eb, sizeof(h->eb));
-		h->qi = st.qi;
-		for (int i = 0; i < ADP_SF_LEN; i++) {
-			memmove(h->xh + 1, h->xh, sizeof(float) * (P - 1));
-			h->xh[0] = xb[i];
-		}
+		(void)enc_sub(&w, ab, x, b, best, idx);
+		ADP_PROF_MARK(6 + 2 * b);   /* residual of block b done */
 	}
-	for (int b = 0; b < ADP_NSUB; b++) {
-		putb(&w, (uint32_t)sfi[b], 5);
-	}
-	for (int i = 0; i < P; i++) {
-		putb(&w, (uint32_t)li[i], adp_tab.lsf_bits[i]);
-	}
-	for (int i = 0; i < N; i++) {
-		putb(&w, idx[i], 5);
-	}
+	memcpy(h->s.y, w.y + N, sizeof(h->s.y));
+	memcpy(h->qh, w.q + N, sizeof(h->qh));
+	memcpy(h->eh, w.e + N, sizeof(h->eh));
+	hdr_write(out, sfi, li);   /* flag 1: every packet's LSF coded on its own */
+	res_write(out + HDR_BYTES, idx);
 	h->n_pkt++;
+	ADP_PROF_MARK(11);
 }
 
 void adp_encode(adp_enc_t *h, const int16_t pcm[ADP_FRAME_NS], uint8_t out[ADP_PKT_BYTES])
@@ -661,43 +774,47 @@ void adp_dec_reset(adp_dec_t *h)
 	adp_dec_init(h);
 }
 
-static inline float conceal_sample(struct adp_syn *s)
+/* n concealment samples from s (history updated) into out (may be NULL) */
+static void conceal_into(struct adp_syn *s, float *out, int n)
 {
-	const float v = clamp2(pred(s, s->alast));
+	float y[P + N];
 
-	push(s, v);
-	return v;
+	memcpy(y, s->y, sizeof(s->y));
+	conceal_run(s->alast, y + P, n);
+	memcpy(s->y, y + n, sizeof(s->y));
+	if (out != NULL) {
+		memcpy(out, y + P, sizeof(float) * (size_t)n);
+	}
 }
 
 void adp_decode_f32(adp_dec_t *h, const uint8_t *in, float out[ADP_FRAME_NS])
 {
 	if (in == NULL) {
-		h->lost_run++;
-		for (int i = 0; i < N; i++) {
-			const float v = conceal_sample(&h->s);
+		const float step = 1.0f / (float)adp_tab.fade_len;
+		float v[N];
 
+		h->lost_run++;
+		conceal_into(&h->s, v, N);
+		for (int i = 0; i < N; i++) {
 			if (h->conceal_n >= adp_tab.conceal_full) {
-				h->fgain -= 1.0f / (float)adp_tab.fade_len;
+				h->fgain -= step;
 				if (h->fgain < 0.0f) {
 					h->fgain = 0.0f;
 				}
 			}
 			h->conceal_n++;
-			out[i] = h->first ? 0.0f : h->fgain * v;
+			out[i] = h->first ? 0.0f : h->fgain * v[i];
 		}
 		return;
 	}
-	struct bits r = { (uint8_t *)in, 0 };
 	int sfi[ADP_NSUB], li[P];
-	float lq[P];
+	uint8_t idx[N];
+	float lq[P], y[P + N];
 
-	(void)getb(&r, 1);   /* flag: always 1 in v0 */
-	for (int b = 0; b < ADP_NSUB; b++) {
-		sfi[b] = (int)getb(&r, 5);
-	}
-	for (int i = 0; i < P; i++) {
-		li[i] = (int)getb(&r, adp_tab.lsf_bits[i]);
-	}
+	ADP_PROF_MARK(20);
+	hdr_read(in, sfi, li);   /* flag (bit 0): always 1 in v0 */
+	res_read(in + HDR_BYTES, idx);
+	ADP_PROF_MARK(21);   /* unpack done */
 	const int restart = h->first || h->lost_run >= (int32_t)adp_tab.mute_after;
 
 	if (restart) {
@@ -711,36 +828,50 @@ void adp_decode_f32(adp_dec_t *h, const uint8_t *in, float out[ADP_FRAME_NS])
 	}
 	lsf_dequant(li, lq);
 	lsf_apply(&h->s, lq);
+	ADP_PROF_MARK(22);   /* LSF dequantisation, interpolation, LSF -> A done */
 	h->lost_run = 0;
 	h->conceal_n = 0;
 	h->fgain = 1.0f;
 	h->first = 0;
+	memcpy(y, h->s.y, sizeof(h->s.y));
 	for (int b = 0; b < ADP_NSUB; b++) {
-		const float sfq = adp_tab.sf_min_log2 + (float)sfi[b] * adp_tab.sf_step;
+		const float g = adp_exp2(sf_log2(sfi[b]));
+		float al[P];
+		int ej = 0;
 
-		h->s.e = sfq;
+		memcpy(al, h->s.a[b], sizeof(al));
 		for (int i = 0; i < ADP_SF_LEN; i++) {
 			const int n0 = b * ADP_SF_LEN + i;
-			const float *a = h->s.a[n0 * ADP_NSUB / N];
-			const int id = (int)getb(&r, 5), mag = id & 15;
-			const float env = adp_exp2(h->s.e);
+			float *yp = &y[P + n0];
+			const int id = idx[n0], mag = id & 15;
+			const float env = g * adp_tab.env_tab[ej + ADP_ENV_J];
 			const float dq = ((id & 16) ? -adp_tab.lev[mag] : adp_tab.lev[mag]) * env;
-			float o = clamp2(pred(&h->s, a) + dq);
 
-			push(&h->s, o);
-			fine(&h->s, mag, sfq);
-			if (h->xf_pos < (int32_t)adp_tab.xfade_len) {
-				const float cs = conceal_sample(&h->conc);
-				const float wg = ((float)h->xf_pos + 1.0f) / ((float)adp_tab.xfade_len + 1.0f);
+			yp[0] = clamp2(PRED12(al, yp) + dq);
+			ej = fine_step(ej, mag);
+		}
+	}
+	memcpy(h->s.y, y + N, sizeof(h->s.y));
+	memcpy(out, y + P, sizeof(float) * N);
+	ADP_PROF_MARK(23);   /* synthesis done */
+	if (h->xf_pos < (int32_t)adp_tab.xfade_len) {   /* crossfade from the concealment */
+		const int n = (int)adp_tab.xfade_len - h->xf_pos < N ? (int)adp_tab.xfade_len - h->xf_pos : N;
+		float cs[N];
 
-				o = wg * o + (1.0f - wg) * h->conc_gain * cs;
-				h->xf_pos++;
-			}
-			if (h->fade_pos < (int32_t)adp_tab.fadein_len) {
-				o *= ((float)h->fade_pos + 1.0f) / ((float)adp_tab.fadein_len + 1.0f);
-				h->fade_pos++;
-			}
-			out[n0] = o;
+		conceal_into(&h->conc, cs, n);
+		for (int i = 0; i < n; i++) {
+			const float wg = ((float)h->xf_pos + 1.0f) / ((float)adp_tab.xfade_len + 1.0f);
+
+			out[i] = wg * out[i] + (1.0f - wg) * h->conc_gain * cs[i];
+			h->xf_pos++;
+		}
+	}
+	if (h->fade_pos < (int32_t)adp_tab.fadein_len) {   /* fade-in after a restart */
+		const int n = (int)adp_tab.fadein_len - h->fade_pos < N ? (int)adp_tab.fadein_len - h->fade_pos : N;
+
+		for (int i = 0; i < n; i++) {
+			out[i] *= ((float)h->fade_pos + 1.0f) / ((float)adp_tab.fadein_len + 1.0f);
+			h->fade_pos++;
 		}
 	}
 }

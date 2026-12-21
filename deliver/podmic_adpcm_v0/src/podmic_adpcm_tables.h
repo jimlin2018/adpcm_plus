@@ -10,6 +10,7 @@
 #include "podmic_adpcm.h"
 
 #define ADP_GRID 256   /* LSF root search grid over (0, pi) */
+#define ADP_ENV_J 100  /* envelope offset range in 0.01 log2 steps (fine_clamp 1.0) */
 
 struct adp_tables {
 	uint32_t version;
@@ -22,6 +23,11 @@ struct adp_tables {
 	float thr[15];                        /* decision thresholds between lev[] */
 	float jay[16];                        /* in-block envelope step (log2) per magnitude index */
 	float sf_min_log2, sf_step, sf_bias, fine_clamp;
+	/* derived from jay / fine_clamp (same quantizer): jay = jay_i x 0.01, offset clamp +-fine_clamp_i */
+	int8_t jay_i[16];
+	int16_t fine_clamp_i;
+	float env_tab[2 * ADP_ENV_J + 1];     /* 2^(j/100), j = -J..J */
+	float inv_tab[2 * ADP_ENV_J + 1];     /* 2^(-j/100) */
 	float lagwin[ADP_ORDER + 1];          /* autocorrelation lag window */
 	float wnc;                            /* white-noise correction factor on R[0] */
 	float gamma_pow[ADP_ORDER];           /* bandwidth expansion gamma^k, k = 1..ORDER */

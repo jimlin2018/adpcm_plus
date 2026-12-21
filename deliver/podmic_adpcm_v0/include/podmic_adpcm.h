@@ -28,32 +28,26 @@ extern "C" {
 #define ADP_NSUB       3       /* LSF interpolation subblocks = scale-factor blocks */
 #define ADP_SF_LEN     40
 
-/* Encoder search: 1 = scale factor refined by analysis-by-synthesis over +-1 step (candidate
- * configuration), 0 = open-loop scale factor only (~45 % less encoder
- * CPU, ViSQOL -0.004 offline). The bitstream format and the decoder are the same either way;
- * the test vectors are made with 1.
+/* Encoder scale factor: 0 (default, final configuration) = open loop; 1 = refined by
+ * analysis-by-synthesis over +-1 step (several times the residual loop, ViSQOL +0.004 offline).
+ * The bitstream format and the decoder are the same either way; the test vectors are made with 0.
  */
 #ifndef ADP_SF_SEARCH
-#define ADP_SF_SEARCH  1
+#define ADP_SF_SEARCH  0
 #endif
 
 /* ---- state (treat as opaque; public only so it can be allocated statically) ---- */
 struct adp_syn {
-	float hb[2 * ADP_ORDER];          /* synthesis history, doubled: hb[hi .. hi + ORDER - 1], newest first */
-	uint8_t hi;
+	float y[ADP_ORDER];               /* synthesis history, oldest first */
 	float a[ADP_NSUB][ADP_ORDER];     /* A(z) = 1 - sum a_k z^-k, per subblock of the current packet */
 	float alast[ADP_ORDER];           /* last subblock of the previous packet (concealment) */
 	float lsf_prev[ADP_ORDER];
-	float e;                          /* log2 envelope */
 };
 
 typedef struct {
 	struct adp_syn s;
 	float xin[2 * ADP_FRAME_NS];      /* analysis buffer: previous + current packet */
-	float xh[ADP_ORDER];              /* last input samples, newest first (open-loop scale factor) */
-	float nb[ADP_ORDER + 2], nk[ADP_ORDER + 2];
-	float qb[2 * (ADP_ORDER + 1)], eb[2 * (ADP_ORDER + 1)];   /* noise-feedback histories, doubled */
-	uint8_t qi;
+	float qh[ADP_ORDER + 1], eh[ADP_ORDER + 1];   /* noise-feedback histories, oldest first */
 	uint32_t n_pkt, lsf_fail;
 } adp_enc_t;
 
@@ -79,7 +73,7 @@ void adp_decode(adp_dec_t *dec, const uint8_t *pkt, int16_t pcm[ADP_FRAME_NS]);
 void adp_encode_f32(adp_enc_t *enc, const float x[ADP_FRAME_NS], uint8_t pkt[ADP_PKT_BYTES]);
 void adp_decode_f32(adp_dec_t *dec, const uint8_t *pkt, float y[ADP_FRAME_NS]);
 
-/* Library and table versions, e.g. "podmic_adpcm 0.1.0 tables 1". */
+/* Library and table versions, e.g. "podmic_adpcm 0.5.0 tables 1". */
 const char *adp_version(void);
 uint32_t adp_tables_version(void);
 
