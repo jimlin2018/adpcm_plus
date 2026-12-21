@@ -1,0 +1,16 @@
+/* Third copy of the library with ADP_PROF_MARK timestamps (public names renamed): cycles per stage. */
+#include <stdint.h>
+#include <cmsis_core.h>
+uint32_t pp_t[32];
+#define ADP_PROF_MARK(k) (pp_t[(k)] = DWT->CYCCNT)
+#define adp_enc_init adp_pp_enc_init
+#define adp_enc_reset adp_pp_enc_reset
+#define adp_dec_init adp_pp_dec_init
+#define adp_dec_reset adp_pp_dec_reset
+#define adp_encode adp_pp_encode
+#define adp_decode adp_pp_decode
+#define adp_encode_f32 adp_pp_encode_f32
+#define adp_decode_f32 adp_pp_decode_f32
+#define adp_version adp_pp_version
+#define adp_tables_version adp_pp_tables_version
+#include "../../deliver/podmic_adpcm_v2/src/podmic_adpcm.c"

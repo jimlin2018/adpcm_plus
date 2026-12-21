@@ -29,4 +29,6 @@ build/
 
 # podmic_adpcm test vectors: packets and wavs are delivered in the zip only; the repo keeps the
 # generator scripts and the sha256 lists (vectors/SHA256SUMS, MANIFEST.sha256)
-deliver/*/vectors/*.adp
+deliver/*/vectors/**/*.adp
+deliver/*/test/adp_tool
+deliver/*/test/adp_tool_*

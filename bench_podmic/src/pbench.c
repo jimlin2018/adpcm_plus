@@ -1,6 +1,7 @@
 /*
  * podmic_adpcm v0 on the target: bit-exact check against the PC vectors and cycles per packet
  * (1 encoder + 4 decoders, as the dongle master; encoder alone; decoder good / lost packet).
+ * Default library = open-loop encoder; the second copy (adp_ol_*, src/pinst_ol.c) = AbS search.
  */
 #include <stdint.h>
 #include <string.h>
@@ -15,6 +16,12 @@ extern const int16_t pv_in[], pv_dec[], pv_dec_loss[];
 extern const uint8_t pv_pkt[], pv_loss[];
 void adp_ol_enc_init(adp_enc_t *e);
 void adp_ol_encode(adp_enc_t *e, const int16_t *pcm, uint8_t *pkt);
+extern uint32_t pp_t[32];
+void adp_pp_enc_init(adp_enc_t *e);
+void adp_pp_encode(adp_enc_t *e, const int16_t *pcm, uint8_t *pkt);
+void adp_pp_dec_init(adp_dec_t *d);
+void adp_pp_decode(adp_dec_t *d, const uint8_t *pkt, int16_t *pcm);
+
 
 static adp_enc_t enc, enc_ol;
 static adp_dec_t dec[4];
@@ -30,6 +37,44 @@ static void rep(const char *what, const struct st *s)
 	bp_print("BENCH,cyc,%s,n=%u,avg=%u,max=%u,mhz_avg=%u.%02u,mhz_max=%u.%02u\n", what, (unsigned)s->n,
 		 (unsigned)avg, (unsigned)s->max, (unsigned)(avg * 400u / 1000000u), (unsigned)(avg * 400u / 10000u % 100u),
 		 (unsigned)(s->max * 400u / 1000000u), (unsigned)(s->max * 400u / 10000u % 100u));
+}
+
+void pmicro_run(void);
+void tcm_run(void);
+/* per-stage cycles: encoder marks 0..11, decoder marks 20..23 (see ADP_PROF_MARK in the library) */
+void prof_run_tag(const char *tag);
+static void prof_run(void)
+{
+	prof_run_tag("ram");
+}
+
+void prof_run_tag(const char *tag)
+{
+	static const char *const en[] = { "win+autocorr", "levinson", "a2lsf", "nf+lsfq+lsf2a",
+		"ol_sf0", "res0", "ol_sf1", "res1", "ol_sf2", "res2" };
+	static const char *const dn[] = { "unpack", "lsf2a", "synth" };
+	uint64_t es[10] = {0}, ds[3] = {0}, et = 0, dt = 0;
+	adp_enc_t e;
+	adp_dec_t d;
+
+	adp_pp_enc_init(&e);
+	adp_pp_dec_init(&d);
+	for (int k = 0; k < pv_npk; k++) {
+		unsigned key = bp_irq_off();
+		uint32_t c0 = DWT->CYCCNT;
+		adp_pp_encode(&e, &pv_in[k * ADP_FRAME_NS], pkt);
+		uint32_t c1 = DWT->CYCCNT;
+		for (int j = 0; j < 10; j++) es[j] += pp_t[j + 1] - pp_t[j];
+		adp_pp_decode(&d, &pv_pkt[k * ADP_PKT_BYTES], out);
+		uint32_t c2 = DWT->CYCCNT;
+		bp_irq_on(key);
+		for (int j = 0; j < 3; j++) ds[j] += pp_t[21 + j] - pp_t[20 + j];
+		et += c1 - c0; dt += c2 - c1;
+	}
+	for (int j = 0; j < 10; j++) bp_print("BENCH,prof,%s,enc,%s,%u\n", tag, en[j], (unsigned)(es[j] / (unsigned)pv_npk));
+	bp_print("BENCH,prof,%s,enc,total,%u\n", tag, (unsigned)(et / (unsigned)pv_npk));
+	for (int j = 0; j < 3; j++) bp_print("BENCH,prof,%s,dec,%s,%u\n", tag, dn[j], (unsigned)(ds[j] / (unsigned)pv_npk));
+	bp_print("BENCH,prof,%s,dec,total,%u\n", tag, (unsigned)(dt / (unsigned)pv_npk));
 }
 
 int pbench_run(void)
@@ -78,11 +123,13 @@ int pbench_run(void)
 			acc(&seo, c3 - c2); acc(&s14o, (c3 - c2) + (c2 - c1)); acc(&sdlost, c4 - c3);
 		}
 	}
-	rep("enc_abs", &se);
-	rep("enc_openloop", &seo);
+	rep("enc_openloop", &se);
+	rep("enc_abs", &seo);
 	rep("dec_good", &sdg);
 	rep("dec_lost", &sdlost);
-	rep("1enc_abs+4dec", &s14);
-	rep("1enc_openloop+4dec", &s14o);
+	rep("1enc_openloop+4dec", &s14);
+	rep("1enc_abs+4dec", &s14o);
+	prof_run();
+	pmicro_run();
 	return bad;
 }
