@@ -67,8 +67,10 @@ typedef struct {
 	float wxb[ADP_AC_PAD + 2 * ADP_FRAME_NS];     /* windowed analysis buffer (zero padding first) */
 	float acc[ADP_ORDER + 1];         /* autocorrelation partial sums of the frame being pushed */
 	float qh[ADP_ORDER + 1], eh[ADP_ORDER + 1];   /* noise-feedback histories, oldest first */
+	float lsfx[ADP_ORDER];            /* previous frame's unquantized LSF as cos(LSF) (seeds the root search) */
 	uint32_t n_pkt, lsf_fail;
 	uint16_t n_in, n_ac;              /* samples pushed into the current frame / autocorrelation done up to */
+	uint8_t lsfx_ok;                  /* lsfx valid */
 } adp_enc_t;
 
 typedef struct {

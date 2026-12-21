@@ -37,7 +37,7 @@
 #define ADP_PROF_MARK(k) ((void)0)
 #endif
 
-#define LIB_VERSION "podmic_adpcm 0.7.0"
+#define LIB_VERSION "podmic_adpcm 0.7.1"
 #define P ADP_ORDER
 #define N ADP_FRAME_NS
 #define NQ (ADP_ORDER + 1)        /* noise-feedback history length */
@@ -219,7 +219,7 @@ static inline void cheb3(const float *c, const float *x, float *f)
 	const float x0 = 2.0f * x[0], x1 = 2.0f * x[1], x2 = 2.0f * x[2];
 	float a0, a1 = 0.0f, a2 = 0.0f, b0, b1 = 0.0f, b2 = 0.0f, d0, d1 = 0.0f, d2 = 0.0f;
 
-	for (int m = P / 2; m >= 1; m--) {
+	_Pragma("GCC unroll 6") for (int m = P / 2; m >= 1; m--) {
 		CHEB_STEP(a0, a1, a2, x0, c[m]);
 		CHEB_STEP(b0, b1, b2, x1, c[m]);
 		CHEB_STEP(d0, d1, d2, x2, c[m]);
@@ -272,11 +272,9 @@ static float lsf_refine(const float *c, float lo, float hi, float flo, float fhi
  * grid (every 2nd point of adp_tab.grid_cos, two points per evaluation) of the polynomial whose root
  * comes next. 0 ok, -1 root count wrong.
  */
-static int a2lsf(const float *a, float *lsf)
+static void lsf_polys(const float *a, float cc[2][P / 2 + 1])
 {
-	float A[P + 2], pp[P + 1], qq[P + 1], cc[2][P / 2 + 1];
-	const float H = PI_F / (float)ADP_GRID;
-	int n = 0;
+	float A[P + 2], pp[P + 1], qq[P + 1];
 
 	A[0] = 1.0f;
 	for (int k = 1; k <= P; k++) {
@@ -295,6 +293,15 @@ static int a2lsf(const float *a, float *lsf)
 		cc[0][m] = 2.0f * pp[P / 2 - m];
 		cc[1][m] = 2.0f * qq[P / 2 - m];
 	}
+}
+
+static int a2lsf(const float *a, float *lsf)
+{
+	float cc[2][P / 2 + 1];
+	const float H = PI_F / (float)ADP_GRID;
+	int n = 0;
+
+	lsf_polys(a, cc);
 	int i0 = 0;                                  /* grid index of the interval start */
 	float w0 = 0.0f;                             /* interval start (w): grid point or the last root */
 	float f0 = cheb1(cc[0], adp_tab.grid_cos[0]);
@@ -357,6 +364,117 @@ static int a2lsf(const float *a, float *lsf)
 	return 0;
 }
 
+/* acos(x), x in [-1, 1]: R(t) = asin(sqrt t) / sqrt t on [0, 1/4] by a degree-5 polynomial (own fit,
+ * max error 3.4e-7 rad in float); |x| >= 1/2: 2 sqrt(z) R(z), z = (1 - |x|) / 2; else pi/2 - x R(x^2)
+ */
+static inline float acos_r(float t)
+{
+	return 1.0f + t * (0.166667923f + t * (0.0749436766f + t * (0.0455576815f + t * (0.0238239840f +
+		t * 0.0426902287f))));
+}
+
+static float adp_acos(float x)
+{
+	const float ax = x < 0.0f ? -x : x;
+
+	if (ax >= 0.5f) {
+		const float z = (1.0f - ax) * 0.5f, s = __builtin_sqrtf(z), r = 2.0f * s * acos_r(z);
+
+		return x < 0.0f ? PI_F - r : r;
+	}
+	return 0.5f * PI_F - x * acos_r(x * x);
+}
+
+/* roots of c (series in x = cos w) in (lo[j], hi[j]) (sign change flo / fhi, one root each), 3 at once:
+ * 4 bisection steps, 4 Illinois (regula falsi, the end kept twice has its value halved) steps, then linear
+ * interpolation
+ */
+static void lsf_root3(const float *c, float *lo, float *hi, float *flo, float *fhi, float *r)
+{
+	int side[3] = { 0, 0, 0 };
+
+	for (int it = 0; it < 8; it++) {
+		float x[3], f[3];
+
+		_Pragma("GCC unroll 3") for (int j = 0; j < 3; j++) {
+			x[j] = it < 4 ? 0.5f * (lo[j] + hi[j]) : lo[j] + (hi[j] - lo[j]) * (flo[j] / (flo[j] - fhi[j]));
+		}
+		cheb3(c, x, f);
+		_Pragma("GCC unroll 3") for (int j = 0; j < 3; j++) {   /* branch-free update */
+			const int sd = sgn_differs(flo[j], f[j]);
+			const float klo = sd && side[j] < 0 ? 0.5f : 1.0f, khi = !sd && side[j] > 0 ? 0.5f : 1.0f;
+
+			hi[j] = sd ? x[j] : hi[j];
+			lo[j] = sd ? lo[j] : x[j];
+			fhi[j] = sd ? f[j] : fhi[j] * khi;
+			flo[j] = sd ? flo[j] * klo : f[j];
+			side[j] = it < 4 ? 0 : (sd ? -1 : 1);
+		}
+	}
+	for (int j = 0; j < 3; j++) {
+		r[j] = lo[j] + (hi[j] - lo[j]) * (flo[j] / (flo[j] - fhi[j]));
+	}
+}
+
+/* A -> LSF seeded by the previous frame's roots xu = cos(LSF) (descending in (-1, 1)), search in x: root i
+ * (of P' for even i, Q' for odd i) between xu[i-1] and xu[i+1], xu[-1] = 1, xu[P] = -1. The brackets of one
+ * polynomial do not overlap and it has exactly P/2 roots in (-1, 1), so a sign change over each of its
+ * brackets means exactly one root in each. Writes the LSF (rad) and the roots in x. 0 ok, -1 a bracket
+ * without a sign change or LSF not ascending (then a2lsf).
+ */
+static int a2lsf_seed(const float *a, const float *xu, float *lsf, float *xr)
+{
+	float cc[2][P / 2 + 1], b[P + 2], fb[P + 2];
+
+	lsf_polys(a, cc);
+	b[0] = 1.0f;
+	memcpy(&b[1], xu, sizeof(float) * P);
+	b[P + 1] = -1.0f;
+	for (int pz = 0; pz < 2; pz++) {   /* polynomial pz at b[pz], b[pz + 2], ..., b[pz + P]: 7 points */
+		float f[3];
+
+		for (int g = 0; g < 2; g++) {
+			const float x[3] = { b[pz + 6 * g], b[pz + 6 * g + 2], b[pz + 6 * g + 4] };
+
+			cheb3(cc[pz], x, f);
+			for (int j = 0; j < 3; j++) {
+				fb[pz + 6 * g + 2 * j] = f[j];
+			}
+		}
+		fb[pz + P] = cheb1(cc[pz], b[pz + P]);
+	}
+	for (int i = 0; i < P; i++) {
+		if (!sgn_differs(fb[i], fb[i + 2])) {
+			return -1;
+		}
+	}
+	for (int pz = 0; pz < 2; pz++) {
+		for (int g = 0; g < 2; g++) {
+			float lo[3], hi[3], flo[3], fhi[3], r[3];
+
+			for (int j = 0; j < 3; j++) {
+				const int i = pz + 6 * g + 2 * j;
+
+				lo[j] = b[i];
+				hi[j] = b[i + 2];
+				flo[j] = fb[i];
+				fhi[j] = fb[i + 2];
+			}
+			lsf_root3(cc[pz], lo, hi, flo, fhi, r);
+			for (int j = 0; j < 3; j++) {
+				xr[pz + 6 * g + 2 * j] = r[j];
+				lsf[pz + 6 * g + 2 * j] = adp_acos(r[j]);
+			}
+		}
+	}
+	for (int i = 1; i < P; i++) {
+		if (!(lsf[i] > lsf[i - 1])) {
+			return -1;
+		}
+	}
+	return 0;
+}
+
 /* LSF -> A. The product of the 2nd-order factors is formed in 64-bit fixed point (Q48 coefficients,
  * |coefficient| <= 4^6 = 2^12, Q30 factors): in float the expansion loses enough precision to move the
  * poles of the 12th-order filter. Exact integer arithmetic, identical on every platform.
@@ -364,13 +482,14 @@ static int a2lsf(const float *a, float *lsf)
 #define QC 48
 
 static inline int64_t mulq30(int64_t c, int32_t b)
-{   /* (c x b) >> 30, c Q48 (|c| < 2^61), b Q30 */
-	const int32_t hi = (int32_t)(c >> 32);
-	const uint32_t lo = (uint32_t)c;
+{   /* floor(c x b / 2^30), c Q48 (|c| < 2^61), b Q30: c = hi 2^31 + lo, 0 <= lo < 2^31, both parts signed
+	 * 32 x 32 -> 64 products (exact, the same value as the full product shifted) */
+	const int32_t hi = (int32_t)(c >> 31);
+	const int32_t lo = (int32_t)(c & 0x7FFFFFFF);
 	const int64_t ph = (int64_t)hi * b;
 	const int64_t pl = (int64_t)lo * b;
 
-	return ph * 4 + (pl >> 30);
+	return ph * 2 + (pl >> 30);
 }
 
 static inline int32_t q30(float v)
@@ -601,10 +720,10 @@ void adp_enc_reset(adp_enc_t *h)
 
 /* per-frame working buffers: history (P or NQ samples) followed by the frame's samples */
 struct encbuf {
-	float y[P + N];          /* reconstruction */
+	float nb[P], nk[NQ];     /* feedback coefficients, nb[k-1] / nk[k-1] for lag k (first: short offsets) */
+	float px[N];             /* open-loop prediction of the input, sum a_k x[n-k] (subblock's A) */
 	float q[NQ + N];         /* noise-feedback state eps - fb */
 	float e[NQ + N];         /* noise-feedback state eps */
-	float nb[P], nk[NQ];     /* feedback coefficients, nb[k-1] / nk[k-1] for lag k */
 };
 
 static void nf_design(struct encbuf *w, const float *a)
@@ -621,47 +740,85 @@ static void nf_design(struct encbuf *w, const float *a)
 	}
 }
 
-/* code subblock b with scale index qq; reads the buffers before the block, writes the block's part;
- * returns sum (d - dq)^2
+/* one sample of the residual loop, given the prediction sum ae = sum a_k e[n-k] and the noise-feedback sums
+ * fq = sum nb q[n-k], fe = sum nk e[n-k]; returns the index, writes eps and the q state
  */
+static inline int enc_one(float x, float px, float ae, float fq, float fe, float env, float inv, float *err,
+			  float *eps, float *qn)
+{
+	const float pr = px - ae;
+	const float fb = fq - fe;
+	const float d = (x - pr) - fb;
+	const int id = quant(d * inv);
+	const float dq = adp_tab.lev_signed[id] * env;
+	const float v = clamp2(pr + dq);
+
+	*err += (d - dq) * (d - dq);
+	*eps = x - v;
+	*qn = *eps - fb;
+	return id;
+}
+
+/* code subblock b with scale index qq; reads the buffers before the block, writes the block's part;
+ * returns sum (d - dq)^2. The prediction from the reconstruction y = x - e is px - sum a_k e[n-k]
+ * (px: the open-loop prediction from the input), so the e history serves both the prediction and the
+ * noise feedback and no reconstruction history is kept. Two samples per step: each coefficient and history
+ * value is loaded once for both; the second sample's lag-1 terms are added when the first one is done.
+ */
+#if ADP_SF_LEN % 2 != 0
+#error "enc_sub: two samples per step"
+#endif
 static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, int qq, uint8_t *idx)
 {
 	const float g = adp_exp2(sf_log2(qq)), gi = adp_exp2(-sf_log2(qq));
-	const float *nb = w->nb, *nk = w->nk, *lv = adp_tab.lev_signed;
-	float al[P];
+	const float *nb = w->nb, *nk = w->nk;
 	float err = 0.0f;
 	int ej = 0;
 
-	memcpy(al, a, sizeof(al));
-	for (int i = 0; i < SL; i++) {
-		const int n0 = b * SL + i;
-		float *y = &w->y[P + n0], *q = &w->q[NQ + n0], *e = &w->e[NQ + n0];
-		const float env = g * adp_tab.env_tab[ej + ADP_ENV_J];
-		const float inv = gi * adp_tab.inv_tab[ej + ADP_ENV_J];
-		const float pr = PRED12(al, y);
-		const float fq = (((nb[0] * q[-1] + nb[4] * q[-5]) + nb[8] * q[-9]) +
-				  ((nb[1] * q[-2] + nb[5] * q[-6]) + nb[9] * q[-10])) +
-				 (((nb[2] * q[-3] + nb[6] * q[-7]) + nb[10] * q[-11]) +
-				  ((nb[3] * q[-4] + nb[7] * q[-8]) + nb[11] * q[-12]));
-		const float fe = ((((nk[0] * e[-1] + nk[4] * e[-5]) + nk[8] * e[-9]) + nk[12] * e[-13]) +
-				  ((nk[1] * e[-2] + nk[5] * e[-6]) + nk[9] * e[-10])) +
-				 (((nk[2] * e[-3] + nk[6] * e[-7]) + nk[10] * e[-11]) +
-				  ((nk[3] * e[-4] + nk[7] * e[-8]) + nk[11] * e[-12]));
-		const float fb = fq - fe;
-		const float d = (x[n0] - pr) - fb;
-		const int id = quant(d * inv);
-		const float dq = lv[id] * env;
-		const float v = clamp2(pr + dq);
-		const float eps = x[n0] - v;
+	float *q = &w->q[NQ + b * SL], *e = &w->e[NQ + b * SL];
+	const float *xs = &x[b * SL], *ps = &w->px[b * SL];
+	uint8_t *ix = idx != NULL ? &idx[b * SL] : NULL;
 
-		err += (d - dq) * (d - dq);
-		q[0] = eps - fb;
-		e[0] = eps;
-		y[0] = v;
-		if (idx != NULL) {
-			idx[n0] = (uint8_t)id;
+	for (int i = 0; i < SL; i += 2, q += 2, e += 2, xs += 2, ps += 2) {
+		float ae0 = 0.0f, ae1 = 0.0f, fe0 = 0.0f, fe1 = 0.0f, fq0 = 0.0f, fq1 = 0.0f;
+
+		_Pragma("GCC unroll 13") for (int j = 1; j <= NQ; j++) {
+			const float ev = e[-j];
+
+			if (j <= P) {
+				ae0 += a[j - 1] * ev;
+				fe1 += nk[j] * ev;
+			}
+			if (j < P) {
+				ae1 += a[j] * ev;
+			}
+			fe0 += nk[j - 1] * ev;
 		}
-		ej = fine_step(ej, id & 15);
+		_Pragma("GCC unroll 12") for (int j = 1; j <= P; j++) {
+			const float qv = q[-j];
+
+			fq0 += nb[j - 1] * qv;
+			if (j < P) {
+				fq1 += nb[j] * qv;
+			}
+		}
+		float env = g * adp_tab.env_tab[ej + ADP_ENV_J];
+		float inv = gi * adp_tab.inv_tab[ej + ADP_ENV_J];
+		const int id0 = enc_one(xs[0], ps[0], ae0, fq0, fe0, env, inv, &err, &e[0], &q[0]);
+
+		ej = fine_step(ej, id0 & 15);
+		ae1 += a[0] * e[0];
+		fe1 += nk[0] * e[0];
+		fq1 += nb[0] * q[0];
+		env = g * adp_tab.env_tab[ej + ADP_ENV_J];
+		inv = gi * adp_tab.inv_tab[ej + ADP_ENV_J];
+		const int id1 = enc_one(xs[1], ps[1], ae1, fq1, fe1, env, inv, &err, &e[1], &q[1]);
+
+		ej = fine_step(ej, id1 & 15);
+		if (ix != NULL) {
+			ix[i] = (uint8_t)id0;
+			ix[i + 1] = (uint8_t)id1;
+		}
 	}
 	return err;
 }
@@ -766,7 +923,7 @@ int adp_enc_finish(adp_enc_t *h, uint8_t out[ADP_PKT_BYTES])
 	struct encbuf w;
 	float *const wx = h->wxb + AC_PAD;
 	const float *const x = h->xin + N;
-	float R[P + 1] = { 0.0f }, a[P], lsf[P], lq[P];
+	float R[P + 1] = { 0.0f }, a[P], lsf[P], lq[P], xr[P];
 	int li[P], sfi[ADP_NSUB];
 	uint8_t idx[N];
 
@@ -789,7 +946,17 @@ int adp_enc_finish(adp_enc_t *h, uint8_t out[ADP_PKT_BYTES])
 		}
 	}
 	ADP_PROF_MARK(2);   /* Levinson done */
-	ok = ok && a2lsf(a, lsf) == 0;
+	if (ok && h->lsfx_ok && a2lsf_seed(a, h->lsfx, lsf, xr) == 0) {
+		memcpy(h->lsfx, xr, sizeof(h->lsfx));
+	} else if (ok && a2lsf(a, lsf) == 0) {
+		h->lsfx_ok = 1;
+		for (int i = 0; i < P; i++) {
+			h->lsfx[i] = adp_cos(lsf[i]);
+		}
+	} else {
+		ok = 0;
+		h->lsfx_ok = 0;
+	}
 	ADP_PROF_MARK(3);   /* A -> LSF done */
 	if (!ok) {
 		h->lsf_fail++;
@@ -817,7 +984,6 @@ int adp_enc_finish(adp_enc_t *h, uint8_t out[ADP_PKT_BYTES])
 	lsf_dequant(li, lq);
 	lsf_apply(&h->s, lq);
 	ADP_PROF_MARK(4);   /* NF design, LSF quantisation, interpolation, LSF -> A done */
-	memcpy(w.y, h->s.y, sizeof(h->s.y));
 	memcpy(w.q, h->qh, sizeof(h->qh));
 	memcpy(w.e, h->eh, sizeof(h->eh));
 	for (int b = 0; b < ADP_NSUB; b++) {
@@ -826,8 +992,10 @@ int adp_enc_finish(adp_enc_t *h, uint8_t out[ADP_PKT_BYTES])
 		float acc = 0.0f;   /* open loop: residual energy of the input through A */
 
 		for (int i = 0; i < SL; i++) {
-			const float r = xb[i] - PRED12(ab, &xb[i]);
+			const float px = PRED12(ab, &xb[i]);
+			const float r = xb[i] - px;
 
+			w.px[b * SL + i] = px;
 			acc += r * r;
 		}
 		const float el = 0.5f * adp_log2(acc / (float)SL + 1e-20f) + adp_tab.sf_bias;
@@ -856,7 +1024,6 @@ int adp_enc_finish(adp_enc_t *h, uint8_t out[ADP_PKT_BYTES])
 		(void)enc_sub(&w, ab, x, b, best, idx);
 		ADP_PROF_MARK(6 + 2 * b);   /* residual of block b done */
 	}
-	memcpy(h->s.y, w.y + N, sizeof(h->s.y));
 	memcpy(h->qh, w.q + N, sizeof(h->qh));
 	memcpy(h->eh, w.e + N, sizeof(h->eh));
 	hdr_write(out, sfi, li);

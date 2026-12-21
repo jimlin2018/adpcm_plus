@@ -20,13 +20,13 @@ endif()
 set_source_files_properties(src/pinst_ol.c src/pprof.c src/pmicro.c ${L}/src/podmic_adpcm.c ${L}/src/podmic_adpcm_tables_${FRAME}.c
                             PROPERTIES COMPILE_OPTIONS "${LIBOPT};-ffp-contract=off;-Wall")
 
-# profiling copy (pprof.c): code + its rodata in the cpuapp TCM (zero wait, no cache); tables stay in MRAM
+# profiling copy (pprof.c): code + its rodata in the cpuapp RAM; tables in MRAM
 zephyr_code_relocate(FILES src/pprof.c LOCATION APP_RAM0_TEXT_RODATA)
-# main library copy + tables in the same RAM (default; -DLIB_RAM=OFF keeps them in MRAM behind the cache,
+# main library code in the same RAM, tables in MRAM behind the cache (0.7: the 32 KB RAM is full) (default; -DLIB_RAM=OFF keeps them in MRAM behind the cache,
 # where the cycles depend on the code layout and on what else ran before)
 if(NOT DEFINED LIB_RAM)
   set(LIB_RAM ON)
 endif()
 if(LIB_RAM)
-  zephyr_code_relocate(FILES ${L}/src/podmic_adpcm.c ${L}/src/podmic_adpcm_tables_${FRAME}.c LOCATION APP_RAM0_TEXT_RODATA)
+  zephyr_code_relocate(FILES ${L}/src/podmic_adpcm.c LOCATION APP_RAM0_TEXT_RODATA)
 endif()

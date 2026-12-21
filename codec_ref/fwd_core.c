@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#define WSMAX 96
 
 #ifndef PKT
 #define PKT 120            /* samples per packet (frame format v2: -DPKT=144) */
@@ -81,7 +82,7 @@ typedef struct {
     syn_t s;
     int is_enc, first;
     /* encoder */
-    double hx1, hy1, xin[2 * PKT], xh[NMAX];
+    double hx1, hy1, xin[2 * PKT + WSMAX], xh[NMAX];
     double nb[NMAX + 2], nk[NMAX + 2], qh[NMAX + 2], eh[NMAX + 2];
     int reset_pending;
     /* decoder */
@@ -254,11 +255,26 @@ static void lsf_apply(fp_t *h, syn_t *s, const double *lsf_new)
     const fp_par_t *P = &h->p;
     double l[NMAX];
     if (h->qlog && h->qlog_n + P->order <= h->qlog_cap) { memcpy(h->qlog + h->qlog_n, lsf_new, sizeof(double) * P->order); h->qlog_n += P->order; }
+    /* diagnostic FWD_INTERP: 0 LSF (default), 1 cos(LSF) domain, 2 LPC (A) domain from the previous frame's
+       last-subblock A to the new frame's A */
+    static int im = -1;
+    if (im < 0) { const char *e = getenv("FWD_INTERP"); im = e ? atoi(e) : 0; }
+    double an[NMAX];
+    if (im == 2) {
+        memcpy(l, lsf_new, sizeof(double) * P->order);
+        lsf_order(P, l);
+        lsf2a(l, P->order, an);
+    }
     for (int j = 0; j < P->nsub; j++) {
         double w = (j + 1.0) / P->nsub;
-        for (int i = 0; i < P->order; i++) l[i] = (1.0 - w) * s->lsf_prev[i] + w * lsf_new[i];
-        lsf_order(P, l);
-        lsf2a(l, P->order, s->a[j]);
+        if (im == 2) {
+            for (int i = 0; i < P->order; i++) s->a[j][i] = j == P->nsub - 1 ? an[i] : (1.0 - w) * s->alast[i] + w * an[i];
+        } else {
+            for (int i = 0; i < P->order; i++)
+                l[i] = im == 1 ? acos((1.0 - w) * cos(s->lsf_prev[i]) + w * cos(lsf_new[i])) : (1.0 - w) * s->lsf_prev[i] + w * lsf_new[i];
+            lsf_order(P, l);
+            lsf2a(l, P->order, s->a[j]);
+        }
         double km = stepdown_kmax(s->a[j], P->order);
         if (km > h->kmax) h->kmax = km;
     }
@@ -490,6 +506,15 @@ static double enc_sub_dd(fp_t *h, encst_t *st, const double *x, int b, int qq, i
     return pa->cost;
 }
 
+/* diagnostic: analysis window moved FWD_WIN_SHIFT samples earlier (0..WSMAX, default 0); the last subblocks
+ * then use extrapolated LPC, and the analysis can run before the packet's last samples arrive */
+static int win_shift(void)
+{
+    static int ws = -1;
+    if (ws < 0) { const char *e = getenv("FWD_WIN_SHIFT"); ws = e ? atoi(e) : 0; ws = ws < 0 ? 0 : (ws > WSMAX ? WSMAX : ws); }
+    return ws;
+}
+
 int fp_enc_packet(void *ph, const double *in, uint8_t *out)
 {
     fp_t *h = ph;
@@ -506,14 +531,15 @@ int fp_enc_packet(void *ph, const double *in, uint8_t *out)
         double y = ah * (h->hy1 + in[i] - h->hx1);
         h->hx1 = in[i]; h->hy1 = y; x[i] = y;
     }
-    memmove(h->xin, h->xin + PKT, sizeof(double) * PKT);
-    memcpy(h->xin + PKT, x, sizeof(double) * PKT);
+    memmove(h->xin, h->xin + PKT, sizeof(double) * (PKT + WSMAX));
+    memcpy(h->xin + PKT + WSMAX, x, sizeof(double) * PKT);
+    const double *xw = h->xin + WSMAX - win_shift();   /* analysis window start (win_shift samples earlier) */
     /* analysis */
     double wx[2 * PKT], R[NMAX + 1], a[NMAX], lsf[NMAX];
     int L1 = P->win_rise, L2 = 2 * PKT - L1;
     for (int i = 0; i < 2 * PKT; i++) {
         double wv = i < L1 ? 0.54 - 0.46 * cos(M_PI * (i + 0.5) / L1) : cos(0.5 * M_PI * (i - L1 + 0.5) / L2);
-        wx[i] = h->xin[i] * wv;
+        wx[i] = xw[i] * wv;
     }
     autocorr(wx, 2 * PKT, p, R);
     for (int k = 1; k <= p; k++) { double t = 2.0 * M_PI * P->lagwin_hz * k / 48000.0; R[k] *= exp(-0.5 * t * t); }

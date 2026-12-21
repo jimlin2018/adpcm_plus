@@ -7,3 +7,5 @@
 | cmp_ref.py | C library vs double reference: output SNR, packet agreement, SNR vs input, decoder on reference packets with 2 % loss (ADP_PKT=120/144, arg: params json) |
 | snr_delta.py | encoder SNR vs input, C library minus reference, 3 decimals (the +-0.1 dB rule) |
 | run_dk.sh | host make check, target vectors (pv_data.c), build bench_podmic, flash the H20 DK (tools/bench_dk.py checks), RTT report (FRAME=144/120) |
+| accept.py | acceptance rule of 2026-12-21: per clip, C library vs double reference, segmental SNR and fwSNRseg within +-0.1 dB, ViSQOL not below the reference by more than 0.005 (whole-clip SNR listed only); last line ACCEPT PASS/FAIL |
+| accept_both.sh | accept.py for frame 144 and 120 of a saved lib pair (DIR/lib144.so, lib120.so) |
