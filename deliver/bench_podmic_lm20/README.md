@@ -3,7 +3,7 @@
 用途：在 nRF54LM20 DK（cpuapp，Cortex-M33，128 MHz）上实测 podmic_adpcm 的编码 / 解码周期，
 同时做位精确检查（和 PC 参考输出逐字节、逐样点比较）。只有 RØDE 自己的代码；不用射频、BT、PMIC、GPIO。
 
-- lib/：podmic_adpcm 库（与 adpcm_plus 里 deliver/podmic_adpcm_v2 的 include/src 完全相同；0.7.3，编码和解码输出都和 0.6.0 不同，内嵌的测试数据 pv_data_*.c 已按 0.7.2 重新生成）
+- lib/：podmic_adpcm 库（与 adpcm_plus 里 deliver/podmic_adpcm_v2 的 include/src 完全相同；0.7.3，编码和解码输出都和 0.6.0 不同，内嵌的测试数据 pv_data_*.c 和 0.7.2 相同；0.7.3 只修了 gcc 15 -O2/-O3 编错编码器的问题，输出与 0.7.2 逐位相同）
 - src/：测试程序（main.c、pbench.c、pprof.c 分段计时、pinst_ol.c ±1 搜索编码器、pmicro.c 指令微测试、
   pv_data_144.c / pv_data_120.c：200 帧测试信号 + 期望包 + 期望解码输出，含 14 个丢包）
 
