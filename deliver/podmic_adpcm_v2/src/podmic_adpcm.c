@@ -37,7 +37,7 @@
 #define ADP_PROF_MARK(k) ((void)0)
 #endif
 
-#define LIB_VERSION "podmic_adpcm 0.7.1"
+#define LIB_VERSION "podmic_adpcm 0.7.2"
 #define P ADP_ORDER
 #define N ADP_FRAME_NS
 #define NQ (ADP_ORDER + 1)        /* noise-feedback history length */
@@ -640,21 +640,22 @@ static void syn_reset(struct adp_syn *s)
 	lsf2a(s->lsf_prev, s->alast);
 }
 
-/* the new frame's LSF: per-subblock A by interpolation from the previous frame's */
+/* the new frame's LSF (ordered): A of the last subblock = A(lsf_new); the earlier subblocks interpolate A
+ * from the previous frame's last subblock (alast) to it (one LSF -> A per frame)
+ */
 static void lsf_apply(struct adp_syn *s, const float *lsf_new)
 {
-	float l[P];
+	float *const an = s->a[ADP_NSUB - 1];
 
-	for (int j = 0; j < ADP_NSUB; j++) {
+	lsf2a(lsf_new, an);
+	for (int j = 0; j < ADP_NSUB - 1; j++) {
 		const float w = (float)(j + 1) / (float)ADP_NSUB;
 
 		for (int i = 0; i < P; i++) {
-			l[i] = (1.0f - w) * s->lsf_prev[i] + w * lsf_new[i];
+			s->a[j][i] = (1.0f - w) * s->alast[i] + w * an[i];
 		}
-		lsf_order(l);
-		lsf2a(l, s->a[j]);
 	}
-	memcpy(s->alast, s->a[ADP_NSUB - 1], sizeof(s->alast));
+	memcpy(s->alast, an, sizeof(s->alast));
 	memcpy(s->lsf_prev, lsf_new, sizeof(s->lsf_prev));
 }
 
