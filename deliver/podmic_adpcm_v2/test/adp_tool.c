@@ -137,6 +137,39 @@ static uint8_t *encode_all(const int16_t *x, long n, long *npk)
 	return p;
 }
 
+/* the same through adp_enc_push / adp_enc_finish, chunk sizes 1, 3, 7, 16, 48, 5, 64, 2, 13 (cycled,
+ * chunks cross frame ends) */
+static uint8_t *encode_push_all(const int16_t *x, long n, long npk)
+{
+	static const int ch[] = { 1, 3, 7, 16, 48, 5, 64, 2, 13 };
+	adp_enc_t e;
+	uint8_t *p = malloc((size_t)npk * ADP_PKT_BYTES);
+	int16_t *xx = calloc((size_t)npk * ADP_FRAME_NS, 2);
+	long pos = 0, k = 0;
+	int c = 0;
+
+	memcpy(xx, x, (size_t)n * 2);
+	adp_enc_init(&e);
+	while (k < npk) {
+		long want = ch[c++ % 9];
+
+		while (want > 0 && k < npk) {
+			const int got = adp_enc_push(&e, xx + pos, (int)want);
+
+			pos += got;
+			want -= got;
+			if (pos == (k + 1) * ADP_FRAME_NS) {
+				if (adp_enc_finish(&e, p + k * ADP_PKT_BYTES) != 0) {
+					printf("adp_enc_finish failed at packet %ld\n", k);
+				}
+				k++;
+			}
+		}
+	}
+	free(xx);
+	return p;
+}
+
 static int16_t *decode_all(const uint8_t *p, long npk, const char *loss)
 {
 	adp_dec_t d;
@@ -212,6 +245,15 @@ int main(int argc, char **argv)
 			}
 			printf("%-24s %ld / %ld packets differ\n", "encoder packets", pd, npk);
 			bad |= pd != 0;
+			uint8_t *pp = encode_push_all(x, n, npk);
+
+			pd = 0;
+			for (long k = 0; k < npk; k++) {
+				pd += memcmp(pp + k * ADP_PKT_BYTES, r + k * ADP_PKT_BYTES, ADP_PKT_BYTES) != 0;
+			}
+			printf("%-24s %ld / %ld packets differ\n", "encoder push (chunks)", pd, npk);
+			bad |= pd != 0;
+			free(pp);
 		}
 		const long rp = len / ADP_PKT_BYTES;
 		int16_t *y = decode_all(r, rp, NULL);

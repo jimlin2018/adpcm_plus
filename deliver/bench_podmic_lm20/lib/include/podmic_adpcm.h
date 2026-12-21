@@ -59,11 +59,16 @@ struct adp_syn {
 	float lsf_prev[ADP_ORDER];
 };
 
+#define ADP_AC_PAD     8          /* zeros in front of the windowed buffer (autocorrelation) */
+
 typedef struct {
 	struct adp_syn s;
 	float xin[2 * ADP_FRAME_NS];      /* analysis buffer: previous + current frame */
+	float wxb[ADP_AC_PAD + 2 * ADP_FRAME_NS];     /* windowed analysis buffer (zero padding first) */
+	float acc[ADP_ORDER + 1];         /* autocorrelation partial sums of the frame being pushed */
 	float qh[ADP_ORDER + 1], eh[ADP_ORDER + 1];   /* noise-feedback histories, oldest first */
 	uint32_t n_pkt, lsf_fail;
+	uint16_t n_in, n_ac;              /* samples pushed into the current frame / autocorrelation done up to */
 } adp_enc_t;
 
 typedef struct {
@@ -86,6 +91,18 @@ void adp_decode(adp_dec_t *dec, const uint8_t *pkt, int16_t pcm[ADP_FRAME_NS]);
 
 /* Float in / out, full scale +-1.0 (e.g. for 24-bit sources). Same bitstream. */
 void adp_encode_f32(adp_enc_t *enc, const float x[ADP_FRAME_NS], uint8_t pkt[ADP_PKT_BYTES]);
+
+/* Split encoder (lower latency): push the frame's samples as they arrive, in any chunk sizes, then call
+ * adp_enc_finish() once the frame has ADP_FRAME_NS samples. The analysis window and the autocorrelation
+ * are done during push (the first push of a frame also does the previous frame's half); finish does the
+ * rest (the critical path after the last sample). The packet is bit-identical to adp_encode() of the same
+ * samples; do not mix the two calls within one frame.
+ * push returns the number of samples taken (fewer if the frame is full); finish returns 0, or -1 (and
+ * writes nothing) if the frame is not complete.
+ */
+int adp_enc_push(adp_enc_t *enc, const int16_t *pcm, int n);
+int adp_enc_push_f32(adp_enc_t *enc, const float *x, int n);
+int adp_enc_finish(adp_enc_t *enc, uint8_t pkt[ADP_PKT_BYTES]);
 void adp_decode_f32(adp_dec_t *dec, const uint8_t *pkt, float y[ADP_FRAME_NS]);
 
 /* Library and table versions, e.g. "podmic_adpcm 0.6.0 frame 144 tables 2". */

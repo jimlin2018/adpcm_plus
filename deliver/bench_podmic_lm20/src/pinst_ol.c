@@ -10,4 +10,7 @@
 #define adp_decode_f32 adp_ol_decode_f32
 #define adp_version adp_ol_version
 #define adp_tables_version adp_ol_tables_version
+#define adp_enc_push adp_ol_enc_push
+#define adp_enc_push_f32 adp_ol_enc_push_f32
+#define adp_enc_finish adp_ol_enc_finish
 #include "../lib/src/podmic_adpcm.c"

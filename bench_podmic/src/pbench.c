@@ -85,6 +85,45 @@ void prof_run_tag(const char *tag)
 	bp_print("BENCH,prof,%s,dec,total,%u\n", tag, (unsigned)(dt / (unsigned)pv_npk));
 }
 
+/* split encoder: adp_enc_push in 3 chunks of ADP_FRAME_NS / 3 (as the audio arrives), then adp_enc_finish
+ * (the critical path after the frame's last sample); packets checked against the vectors */
+static void split_run(void)
+{
+	struct st sp0 = {0}, sp = {0}, spt = {0}, sf = {0};
+	uint32_t bad = 0;
+
+	for (int rep_i = 0; rep_i < 3; rep_i++) {
+		adp_enc_init(&enc);
+		for (int k = 0; k < pv_npk; k++) {
+			uint32_t tot = 0;
+
+			memcpy(xr, &pv_in[k * ADP_FRAME_NS], sizeof(xr));
+			for (int c = 0; c < 3; c++) {
+				unsigned key = bp_irq_off();
+				uint32_t c0 = DWT->CYCCNT;
+				adp_enc_push(&enc, &xr[c * (ADP_FRAME_NS / 3)], ADP_FRAME_NS / 3);
+				uint32_t c1 = DWT->CYCCNT;
+				bp_irq_on(key);
+				acc(c == 0 ? &sp0 : &sp, c1 - c0);
+				tot += c1 - c0;
+			}
+			acc(&spt, tot);
+			unsigned key = bp_irq_off();
+			uint32_t c0 = DWT->CYCCNT;
+			adp_enc_finish(&enc, pkt);
+			uint32_t c1 = DWT->CYCCNT;
+			bp_irq_on(key);
+			acc(&sf, c1 - c0);
+			bad += memcmp(pkt, &pv_pkt[k * ADP_PKT_BYTES], ADP_PKT_BYTES) != 0;
+		}
+	}
+	rep("split_push_first_chunk", &sp0);
+	rep("split_push_other_chunk", &sp);
+	rep("split_push_per_frame", &spt);
+	rep("split_finish", &sf);
+	bp_print("BENCH,exact_split,packets_differ=%u,%s\n", (unsigned)bad, bad ? "FAIL" : "PASS");
+}
+
 int pbench_run(void)
 {
 	int bad = 0;
@@ -140,6 +179,7 @@ int pbench_run(void)
 	rep("dec_lost", &sdlost);
 	rep("1enc_openloop+4dec", &s14);
 	rep("1enc_abs+4dec", &s14o);
+	split_run();
 	prof_run();
 	pmicro_run();
 	return bad;

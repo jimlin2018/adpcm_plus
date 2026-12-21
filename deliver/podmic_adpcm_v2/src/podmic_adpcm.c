@@ -667,20 +667,23 @@ static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, in
 }
 
 /* autocorrelation R[0..P] of the windowed frame pair (P = 12); each lag summed in ascending i (the same
- * order as one lag at a time). wx has AC_PAD zeros in front, so every lag of a block starts at the block's
- * first lag (the extra products are +-0 and leave the sums unchanged). Blocks of 8 and 5 lags, 4 samples
- * per step: the lags are independent chains, each window sample is loaded once per step. 0 = silence.
+ * order as one lag at a time), accumulated over sample ranges as the samples are pushed. wx has AC_PAD
+ * zeros in front, so every lag of a block can start at the block's first lag (the extra products are +-0
+ * and leave the sums unchanged). Blocks of 8 and 5 lags, 4 samples per step: the lags are independent
+ * chains, each window sample is loaded once per step.
  */
-#define AC_PAD 8
-#if ADP_ORDER != 12 || (2 * ADP_FRAME_NS) % 4 != 0
-#error "autocorr: written for order 12 and a window length divisible by 4"
+#define AC_PAD ADP_AC_PAD
+#if ADP_ORDER != 12 || ADP_FRAME_NS % 4 != 0 || AC_PAD < 8
+#error "autocorr: written for order 12, a frame length divisible by 4 and 8 padding zeros"
 #endif
 #define AC_BLOCK(NAME, L)                                                         \
-	static void NAME(const float *wx, int k, float *c)                        \
+	static void NAME(const float *wx, int k, int i0, int i1, float *c)        \
 	{                                                                         \
-		float acc[L] = { 0.0f };                                          \
+		float acc[L];                                                     \
                                                                                   \
-		for (int i = k; i < 2 * N; i += 4) {                              \
+		_Pragma("GCC unroll 8") for (int j = 0; j < L; j++)               \
+			acc[j] = c[j];                                            \
+		for (int i = i0; i < i1; i += 4) {                                \
 			const float *u = &wx[i - k];                              \
 			float v[4], w[L + 3];                                     \
                                                                                   \
@@ -698,34 +701,84 @@ static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, in
 AC_BLOCK(ac_block8, 8)
 AC_BLOCK(ac_block5, 5)
 
-static int autocorr(const float *wx, float *R)
+/* autocorrelation over i in [i0, i1), i1 - i0 divisible by 4, i0 >= 8 or the frame's first range */
+static void ac_range(const float *wx, int i0, int i1, float *acc)
 {
-	float c[P + 1];
-
-	ac_block8(wx, 0, &c[0]);
-	ac_block5(wx, 8, &c[8]);
-	for (int k = 0; k <= P; k++) {
-		R[k] = c[k] * adp_tab.lagwin[k];
-	}
-	return R[0] > 0.0f;
+	ac_block8(wx, 0, i0, i1, acc);
+	ac_block5(wx, 8, i0 < 8 ? 8 : i0, i1, acc + 8);
 }
 
-void adp_encode_f32(adp_enc_t *h, const float x[ADP_FRAME_NS], uint8_t out[ADP_PKT_BYTES])
+/* the same, one sample at a time (the last < 4 samples of a frame) */
+static void ac_tail(const float *wx, int i0, int i1, float *acc)
+{
+	for (int i = i0; i < i1; i++) {
+		for (int k = 0; k <= P; k++) {
+			acc[k] += wx[i] * wx[i - k];
+		}
+	}
+}
+
+static int enc_push(adp_enc_t *h, const int16_t *pcm, const float *xf, int n)
+{
+	float *const wx = h->wxb + AC_PAD;
+	int m;
+
+	if (n <= 0) {
+		return 0;
+	}
+	if (h->n_in == 0) {   /* first push of a frame: the previous frame's half of the window */
+		memset(h->wxb, 0, sizeof(float) * AC_PAD);
+		for (int i = 0; i < N; i++) {
+			wx[i] = h->xin[i] * adp_tab.win[i];
+		}
+		memset(h->acc, 0, sizeof(h->acc));
+		ac_range(wx, 0, N, h->acc);
+		h->n_ac = N;
+	}
+	n = n > N - h->n_in ? N - h->n_in : n;
+	for (int t = 0; t < n; t++) {
+		const int i = N + h->n_in + t;
+
+		h->xin[i] = pcm != NULL ? (float)pcm[t] * (1.0f / 32768.0f) : xf[t];
+		wx[i] = h->xin[i] * adp_tab.win[i];
+	}
+	h->n_in = (uint16_t)(h->n_in + n);
+	m = (N + h->n_in - h->n_ac) & ~3;
+	if (m > 0) {
+		ac_range(wx, h->n_ac, h->n_ac + m, h->acc);
+		h->n_ac = (uint16_t)(h->n_ac + m);
+	}
+	return n;
+}
+
+int adp_enc_push(adp_enc_t *h, const int16_t *pcm, int n)
+{
+	return enc_push(h, pcm, NULL, n);
+}
+
+int adp_enc_push_f32(adp_enc_t *h, const float *x, int n)
+{
+	return enc_push(h, NULL, x, n);
+}
+
+int adp_enc_finish(adp_enc_t *h, uint8_t out[ADP_PKT_BYTES])
 {
 	struct encbuf w;
-	float wxb[AC_PAD + 2 * N], *const wx = wxb + AC_PAD, R[P + 1] = { 0.0f }, a[P], lsf[P], lq[P];
+	float *const wx = h->wxb + AC_PAD;
+	const float *const x = h->xin + N;
+	float R[P + 1] = { 0.0f }, a[P], lsf[P], lq[P];
 	int li[P], sfi[ADP_NSUB];
 	uint8_t idx[N];
 
-	ADP_PROF_MARK(0);
-	memmove(h->xin, h->xin + N, sizeof(float) * N);
-	memcpy(h->xin + N, x, sizeof(float) * N);
-	/* analysis */
-	memset(wxb, 0, sizeof(float) * AC_PAD);
-	for (int i = 0; i < 2 * N; i++) {
-		wx[i] = h->xin[i] * adp_tab.win[i];
+	if (h->n_in != N) {
+		return -1;
 	}
-	int ok = autocorr(wx, R);
+	ADP_PROF_MARK(0);
+	ac_tail(wx, h->n_ac, 2 * N, h->acc);
+	for (int k = 0; k <= P; k++) {
+		R[k] = h->acc[k] * adp_tab.lagwin[k];
+	}
+	int ok = R[0] > 0.0f;
 
 	R[0] *= adp_tab.wnc;
 	ADP_PROF_MARK(1);   /* window + autocorrelation done */
@@ -809,17 +862,24 @@ void adp_encode_f32(adp_enc_t *h, const float x[ADP_FRAME_NS], uint8_t out[ADP_P
 	hdr_write(out, sfi, li);
 	res_write(out + HDR_BYTES, idx);
 	h->n_pkt++;
+	memmove(h->xin, h->xin + N, sizeof(float) * N);
+	h->n_in = 0;
 	ADP_PROF_MARK(11);
+	return 0;
+}
+
+void adp_encode_f32(adp_enc_t *h, const float x[ADP_FRAME_NS], uint8_t out[ADP_PKT_BYTES])
+{
+	h->n_in = 0;   /* a whole frame: drop a partly pushed one */
+	(void)enc_push(h, NULL, x, N);
+	(void)adp_enc_finish(h, out);
 }
 
 void adp_encode(adp_enc_t *h, const int16_t pcm[ADP_FRAME_NS], uint8_t out[ADP_PKT_BYTES])
 {
-	float x[N];
-
-	for (int i = 0; i < N; i++) {
-		x[i] = (float)pcm[i] * (1.0f / 32768.0f);
-	}
-	adp_encode_f32(h, x, out);
+	h->n_in = 0;   /* a whole frame: drop a partly pushed one */
+	(void)enc_push(h, pcm, NULL, N);
+	(void)adp_enc_finish(h, out);
 }
 
 /* ------------------------------------------------------------------ decoder */

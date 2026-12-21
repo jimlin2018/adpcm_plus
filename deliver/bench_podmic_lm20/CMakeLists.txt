@@ -1,5 +1,5 @@
-# podmic_adpcm 0.6.0 benchmark + bit-exact check for the nRF54LM20 DK (cpuapp, Cortex-M33). RODE code only.
-#   west build -b nrf54lm20dk/nrf54lm20a/cpuapp <this folder> [-- -DFRAME=120]
+# podmic_adpcm benchmark (library 0.7.0 dev) + bit-exact check for the nRF54LM20 DK (cpuapp, Cortex-M33). RODE code only.
+#   west build -b nrf54lm20dk/nrf54lm20b/cpuapp <this folder> [-- -DFRAME=120]
 # The library (lib/) is built three times: default (open-loop encoder; bit-exact check + cycles),
 # AbS search (src/pinst_ol.c, cycles only), profiling marks (src/pprof.c, cycles per stage).
 cmake_minimum_required(VERSION 3.20.0)

@@ -4,6 +4,9 @@
 uint32_t pp_t[32];
 #define ADP_PROF_MARK(k) (pp_t[(k)] = DWT->CYCCNT)
 #define adp_enc_init adp_pp_enc_init
+#define adp_enc_push adp_pp_enc_push
+#define adp_enc_push_f32 adp_pp_enc_push_f32
+#define adp_enc_finish adp_pp_enc_finish
 #define adp_enc_reset adp_pp_enc_reset
 #define adp_dec_init adp_pp_dec_init
 #define adp_dec_reset adp_pp_dec_reset

@@ -1,9 +1,9 @@
-# bench_podmic_lm20：podmic_adpcm 0.6.0 在 nRF54LM20 DK 上的周期测试
+# bench_podmic_lm20：podmic_adpcm（当前开发版 0.7.0）在 nRF54LM20 DK 上的周期测试
 
-用途：在 nRF54LM20 DK（cpuapp，Cortex-M33，128 MHz）上实测 podmic_adpcm 0.6.0 的编码 / 解码周期，
+用途：在 nRF54LM20 DK（cpuapp，Cortex-M33，128 MHz）上实测 podmic_adpcm 的编码 / 解码周期，
 同时做位精确检查（和 PC 参考输出逐字节、逐样点比较）。只有 RØDE 自己的代码；不用射频、BT、PMIC、GPIO。
 
-- lib/：podmic_adpcm 0.6.0 库（与交付包 podmic_adpcm_v2 的 include/src 完全相同）
+- lib/：podmic_adpcm 库（与 adpcm_plus 里 deliver/podmic_adpcm_v2 的 include/src 完全相同；0.7.0 开发版，码流与 0.6.0 逐位相同）
 - src/：测试程序（main.c、pbench.c、pprof.c 分段计时、pinst_ol.c ±1 搜索编码器、pmicro.c 指令微测试、
   pv_data_144.c / pv_data_120.c：200 帧测试信号 + 期望包 + 期望解码输出，含 14 个丢包）
 
@@ -14,13 +14,13 @@
 
 ```sh
 # 144 样点（3 ms，默认）
-west build -p always -b nrf54lm20dk/nrf54lm20a/cpuapp bench_podmic_lm20 -d build_lm20_144
+west build -p always -b nrf54lm20dk/nrf54lm20b/cpuapp bench_podmic_lm20 -d build_lm20_144
 
 # 120 样点（2.5 ms）
-west build -p always -b nrf54lm20dk/nrf54lm20a/cpuapp bench_podmic_lm20 -d build_lm20_120 -- -DFRAME=120
+west build -p always -b nrf54lm20dk/nrf54lm20b/cpuapp bench_podmic_lm20 -d build_lm20_120 -- -DFRAME=120
 
 # 控制台用 RTT、不用 UART（可选）
-west build -p always -b nrf54lm20dk/nrf54lm20a/cpuapp bench_podmic_lm20 -d build_lm20_144_rtt -- -DEXTRA_CONF_FILE=rtt.conf
+west build -p always -b nrf54lm20dk/nrf54lm20b/cpuapp bench_podmic_lm20 -d build_lm20_144_rtt -- -DEXTRA_CONF_FILE=rtt.conf
 ```
 
 如果工作区默认用 sysbuild 且出问题，加上 `--no-sysbuild`。不要改编译选项：库需要
@@ -44,12 +44,16 @@ west flash -d build_lm20_144      # 只烧应用核，不需要擦整片
 |---|---|
 | `BENCH,hdr,board=…,soc=…` | 板子 / SoC / Zephyr 版本 |
 | `BENCH,clk,when=…,hz=…` | 用系统定时器校准出来的实际核心时钟（应约 128000000） |
-| `BENCH,lib,podmic_adpcm 0.6.0 frame 144 tables 2,…` | 库版本、帧长、状态大小 |
+| `BENCH,lib,podmic_adpcm 0.7.0 frame 144 tables 2,…` | 库版本、帧长、状态大小 |
 | `BENCH,exact,…,PASS` | 位精确检查：编码包、无丢包解码、有丢包解码全部一致才是 PASS |
 | `BENCH,cyc,enc_openloop,…avg=…,max=…,mhz_avg=…` | 默认编码器，每帧周期数，以及按 48 kHz 帧率折算的 MHz |
 | `BENCH,cyc,dec_good / dec_lost` | 解码一个好包 / 一个丢包（隐藏） |
 | `BENCH,cyc,1enc_openloop+4dec` | 1 路编码 + 4 路解码合计 |
 | `BENCH,cyc,enc_abs / 1enc_abs+4dec` | ±1 搜索编码器（编译选项，只作参考） |
+| `BENCH,cyc,split_push_first_chunk / split_push_other_chunk` | 拆分编码：adp_enc_push 每次送 1/3 帧（48 样点）的周期；每帧第一次 push 还要算上一帧那一半窗 |
+| `BENCH,cyc,split_push_per_frame` | 每帧 push 合计（攒帧期间算，不在关键路径上） |
+| `BENCH,cyc,split_finish` | adp_enc_finish：帧的最后一个样点之后到包出来的周期数（关键路径，直接加在延时上） |
+| `BENCH,exact_split,…,PASS` | 拆分编码的包和整帧编码逐位一致 |
 | `BENCH,prof,rram,enc / dec,<阶段>,<周期>` | 每个阶段每帧的平均周期 |
 | `BENCH,micro,rram,…` | 单条指令序列的微测试（看浮点依赖链、RRAM 取指的代价） |
 | `BENCH,end,…,status=PASS` | 一份报告结束；FAIL 表示位精确检查没过，周期数不可信，请一并发回 |
