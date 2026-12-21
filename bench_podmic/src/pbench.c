@@ -33,10 +33,13 @@ static void acc(struct st *s, uint32_t c) { s->sum += c; s->max = c > s->max ? c
 static void rep(const char *what, const struct st *s)
 {
 	const uint32_t avg = s->n ? (uint32_t)(s->sum / s->n) : 0;
-	/* MHz needed at 400 packets/s = cycles per packet x 400 / 1e6 */
+	/* MHz needed at the frame rate 48000 / ADP_FRAME_NS (333.3 fps at 144, 400 fps at 120), x100 */
+	const uint32_t ma = (uint32_t)((uint64_t)avg * 48000u / ADP_FRAME_NS / 10000u);
+	const uint32_t mm = (uint32_t)((uint64_t)s->max * 48000u / ADP_FRAME_NS / 10000u);
+
 	bp_print("BENCH,cyc,%s,n=%u,avg=%u,max=%u,mhz_avg=%u.%02u,mhz_max=%u.%02u\n", what, (unsigned)s->n,
-		 (unsigned)avg, (unsigned)s->max, (unsigned)(avg * 400u / 1000000u), (unsigned)(avg * 400u / 10000u % 100u),
-		 (unsigned)(s->max * 400u / 1000000u), (unsigned)(s->max * 400u / 10000u % 100u));
+		 (unsigned)avg, (unsigned)s->max, (unsigned)(ma / 100u), (unsigned)(ma % 100u),
+		 (unsigned)(mm / 100u), (unsigned)(mm % 100u));
 }
 
 void pmicro_run(void);
