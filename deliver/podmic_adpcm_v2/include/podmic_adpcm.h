@@ -1,0 +1,99 @@
+/*
+ * PodMic Air ADPCM: RODE's own forward-adaptive ADPCM, 48 kHz mono, 5 bits per sample.
+ *
+ *   Frame format v2 (default):  144 samples (3 ms)   -> 96 bytes
+ *   Frame format v0 (option):   120 samples (2.5 ms) -> 81 bytes   (build with -DADP_FRAME_NS=120)
+ *
+ *   encode: one frame of samples -> one packet      decode: one packet (or NULL = lost) -> one frame
+ *
+ * Single-precision float, no libm, no malloc, no global state: every encoder / decoder is a
+ * caller-owned struct, so any number of instances can run (e.g. 1 encoder + 4 decoders).
+ * Not thread-safe per instance; different instances are independent.
+ * Algorithmic delay: none beyond the frame (no look-ahead).
+ * Build with -ffp-contract=off and without -ffast-math so that every platform produces the
+ * same bits as the test vectors (see README.md).
+ *
+ * Copyright (c) 2026 RODE. RODE proprietary.
+ */
+#ifndef PODMIC_ADPCM_H_
+#define PODMIC_ADPCM_H_
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef ADP_FRAME_NS
+#define ADP_FRAME_NS   144     /* samples per frame / packet */
+#endif
+
+#define ADP_SR_HZ      48000
+#define ADP_ORDER      12
+#define ADP_NSUB       3       /* LSF interpolation subblocks = scale-factor blocks */
+#define ADP_SF_LEN     (ADP_FRAME_NS / ADP_NSUB)
+
+#if ADP_FRAME_NS == 144
+#define ADP_PKT_BYTES  96      /* 768 bits: 3 x 5 scale + 33 LSF + 144 x 5 residual */
+#define ADP_FLAG_BITS  0
+#elif ADP_FRAME_NS == 120
+#define ADP_PKT_BYTES  81      /* 648 bits: 1 flag + 3 x 5 scale + 32 LSF + 120 x 5 residual */
+#define ADP_FLAG_BITS  1
+#else
+#error "ADP_FRAME_NS must be 144 (format v2) or 120 (format v0)"
+#endif
+
+/* Encoder scale factor: 0 (default, final configuration) = open loop; 1 = refined by
+ * analysis-by-synthesis over +-1 step (several times the residual loop, ViSQOL +0.004 offline).
+ * The bitstream format and the decoder are the same either way; the test vectors are made with 0.
+ */
+#ifndef ADP_SF_SEARCH
+#define ADP_SF_SEARCH  0
+#endif
+
+/* ---- state (treat as opaque; public only so it can be allocated statically) ---- */
+struct adp_syn {
+	float y[ADP_ORDER];               /* synthesis history, oldest first */
+	float a[ADP_NSUB][ADP_ORDER];     /* A(z) = 1 - sum a_k z^-k, per subblock of the current frame */
+	float alast[ADP_ORDER];           /* last subblock of the previous frame (concealment) */
+	float lsf_prev[ADP_ORDER];
+};
+
+typedef struct {
+	struct adp_syn s;
+	float xin[2 * ADP_FRAME_NS];      /* analysis buffer: previous + current frame */
+	float qh[ADP_ORDER + 1], eh[ADP_ORDER + 1];   /* noise-feedback histories, oldest first */
+	uint32_t n_pkt, lsf_fail;
+} adp_enc_t;
+
+typedef struct {
+	struct adp_syn s, conc;
+	int32_t lost_run, conceal_n, fade_pos, xf_pos;
+	float fgain, conc_gain;
+	uint8_t first;
+} adp_dec_t;
+
+/* Cold start. reset() = init(): the next packet starts from zero history. */
+void adp_enc_init(adp_enc_t *enc);
+void adp_enc_reset(adp_enc_t *enc);
+void adp_dec_init(adp_dec_t *dec);
+void adp_dec_reset(adp_dec_t *dec);
+
+/* 16-bit PCM in / out (full scale +-32768). */
+void adp_encode(adp_enc_t *enc, const int16_t pcm[ADP_FRAME_NS], uint8_t pkt[ADP_PKT_BYTES]);
+/* pkt == NULL: the packet was lost; concealment (extrapolation, then fade to silence) is output. */
+void adp_decode(adp_dec_t *dec, const uint8_t *pkt, int16_t pcm[ADP_FRAME_NS]);
+
+/* Float in / out, full scale +-1.0 (e.g. for 24-bit sources). Same bitstream. */
+void adp_encode_f32(adp_enc_t *enc, const float x[ADP_FRAME_NS], uint8_t pkt[ADP_PKT_BYTES]);
+void adp_decode_f32(adp_dec_t *dec, const uint8_t *pkt, float y[ADP_FRAME_NS]);
+
+/* Library and table versions, e.g. "podmic_adpcm 0.6.0 frame 144 tables 2". */
+const char *adp_version(void);
+uint32_t adp_tables_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PODMIC_ADPCM_H_ */
