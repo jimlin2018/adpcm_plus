@@ -20,6 +20,9 @@ extern uint32_t pp_t[32];
 void adp_pp_enc_init(adp_enc_t *e);
 void adp_pp_encode(adp_enc_t *e, const int16_t *pcm, uint8_t *pkt);
 void adp_pp_dec_init(adp_dec_t *d);
+int adp_pp_enc_push(adp_enc_t *h, const int16_t *pcm, int n);
+int adp_pp_enc_finish(adp_enc_t *h, uint8_t out[ADP_PKT_BYTES]);
+extern uint32_t pp_grid, pp_rep;
 void adp_pp_decode(adp_dec_t *d, const uint8_t *pkt, int16_t *pcm);
 
 
@@ -90,7 +93,7 @@ void prof_run_tag(const char *tag)
 static void split_run(void)
 {
 	struct st sp0 = {0}, sp = {0}, spt = {0}, sf = {0};
-	uint32_t bad = 0;
+	uint32_t bad = 0, sf_arg = 0, sf_2nd = 0;
 
 	for (int rep_i = 0; rep_i < 3; rep_i++) {
 		adp_enc_init(&enc);
@@ -113,6 +116,8 @@ static void split_run(void)
 			adp_enc_finish(&enc, pkt);
 			uint32_t c1 = DWT->CYCCNT;
 			bp_irq_on(key);
+			if (c1 - c0 > sf.max) { sf_2nd = sf.max; sf_arg = (uint32_t)(rep_i * 1000 + k); }
+			else if (c1 - c0 > sf_2nd) { sf_2nd = c1 - c0; }
 			acc(&sf, c1 - c0);
 			bad += memcmp(pkt, &pv_pkt[k * ADP_PKT_BYTES], ADP_PKT_BYTES) != 0;
 		}
@@ -121,7 +126,147 @@ static void split_run(void)
 	rep("split_push_other_chunk", &sp);
 	rep("split_push_per_frame", &spt);
 	rep("split_finish", &sf);
+	bp_print("BENCH,fin_lib,max_at_run=%u,frame=%u,second_max=%u\n", (unsigned)(sf_arg / 1000), (unsigned)(sf_arg % 1000),
+		 (unsigned)sf_2nd);
 	bp_print("BENCH,exact_split,packets_differ=%u,%s\n", (unsigned)bad, bad ? "FAIL" : "PASS");
+}
+
+/* adp_enc_finish per frame (profiling copy): distribution, the worst frames and where their cycles go.
+ * Run 0 starts cold (first calls after boot); runs 1, 2 repeat the same 200 frames warm. Frame 0 of every
+ * run has no previous LSF, so its A -> LSF always uses the grid search. */
+#define FS_RUNS 3
+static uint32_t fs_c[FS_RUNS * 200];
+static uint8_t fs_g[FS_RUNS * 200];
+static uint16_t fs_st[FS_RUNS * 200][4];   /* stages: autocorr, levinson, a2lsf, quant+lsf2a */
+static void sort_u32(uint32_t *v, int n)
+{
+	for (int i = 1; i < n; i++) {
+		uint32_t t = v[i];
+		int j = i - 1;
+
+		while (j >= 0 && v[j] > t) { v[j + 1] = v[j]; j--; }
+		v[j + 1] = t;
+	}
+}
+static void finish_stats(void)
+{
+	static uint32_t srt[FS_RUNS * 200];
+	adp_enc_t e;
+	const int nf = pv_npk < 200 ? pv_npk : 200;
+	int n = 0;
+	uint32_t ng = 0, maxg = 0, maxn = 0, r0 = pp_rep;
+
+	for (int r = 0; r < FS_RUNS; r++) {
+		adp_pp_enc_init(&e);
+		for (int k = 0; k < nf; k++, n++) {
+			memcpy(xr, &pv_in[k * ADP_FRAME_NS], sizeof(xr));
+			for (int c = 0; c < 3; c++) {
+				adp_pp_enc_push(&e, &xr[c * (ADP_FRAME_NS / 3)], ADP_FRAME_NS / 3);
+			}
+			const uint32_t g0 = pp_grid;
+			unsigned key = bp_irq_off();
+			uint32_t c0 = DWT->CYCCNT;
+			adp_pp_enc_finish(&e, pkt);
+			uint32_t c1 = DWT->CYCCNT;
+			bp_irq_on(key);
+			fs_c[n] = c1 - c0;
+			fs_g[n] = (uint8_t)(pp_grid != g0);
+			for (int j = 0; j < 4; j++) fs_st[n][j] = (uint16_t)(pp_t[j + 1] - pp_t[j]);
+			ng += fs_g[n];
+			if (fs_g[n]) { maxg = fs_c[n] > maxg ? fs_c[n] : maxg; } else { maxn = fs_c[n] > maxn ? fs_c[n] : maxn; }
+		}
+	}
+	memcpy(srt, fs_c, sizeof(uint32_t) * (unsigned)n);
+	sort_u32(srt, n);
+	bp_print("BENCH,fin,n=%d,p50=%u,p90=%u,p99=%u,max=%u,grid_frames=%u,max_grid=%u,max_seeded=%u\n", n,
+		 (unsigned)srt[n / 2], (unsigned)srt[n * 9 / 10], (unsigned)srt[n * 99 / 100], (unsigned)srt[n - 1],
+		 (unsigned)ng, (unsigned)maxg, (unsigned)maxn);
+	bp_print("BENCH,fin,repair_frames=%u\n", (unsigned)(pp_rep - r0));
+	for (int r = 0; r < FS_RUNS; r++) {
+		bp_print("BENCH,fin,run%d_frame0,%u,grid=%u\n", r, (unsigned)fs_c[r * nf], (unsigned)fs_g[r * nf]);
+	}
+	for (int t = 0; t < 8; t++) {   /* the 8 slowest frames */
+		int bi = 0;
+
+		for (int i = 1; i < n; i++) bi = fs_c[i] > fs_c[bi] ? i : bi;
+		bp_print("BENCH,fin,top%d,run=%d,frame=%d,cyc=%u,grid=%u,ac=%u,lev=%u,a2lsf=%u,quant=%u\n", t, bi / nf,
+			 bi % nf, (unsigned)fs_c[bi], (unsigned)fs_g[bi], fs_st[bi][0], fs_st[bi][1], fs_st[bi][2], fs_st[bi][3]);
+		fs_c[bi] = 0;
+	}
+	/* forced worst path: a seed every level fails on (all seeds together), so each frame runs levels 1-3
+	 * and the grid search */
+	{
+		uint32_t g0 = pp_grid, wmax = 0;
+
+		adp_pp_enc_init(&e);
+		for (int k = 0; k < nf; k++) {
+			memcpy(xr, &pv_in[k * ADP_FRAME_NS], sizeof(xr));
+			for (int c = 0; c < 3; c++) {
+				adp_pp_enc_push(&e, &xr[c * (ADP_FRAME_NS / 3)], ADP_FRAME_NS / 3);
+			}
+			for (int i = 0; i < ADP_ORDER; i++) e.lsfx[i] = 0.999f - 1e-4f * (float)i;
+			unsigned key = bp_irq_off();
+			uint32_t c0 = DWT->CYCCNT;
+			adp_pp_enc_finish(&e, pkt);
+			uint32_t c1 = DWT->CYCCNT;
+			bp_irq_on(key);
+			srt[k] = c1 - c0;
+			wmax = srt[k] > wmax ? srt[k] : wmax;
+		}
+		sort_u32(srt, nf);
+		bp_print("BENCH,fin_forced,n=%d,grid_frames=%u,p50=%u,p99=%u,max=%u\n", nf, (unsigned)(pp_grid - g0),
+			 (unsigned)srt[nf / 2], (unsigned)srt[nf * 99 / 100], (unsigned)wmax);
+	}
+	/* typical stage cycles: run 2 medians */
+	for (int j = 0; j < 4; j++) {
+		for (int i = 0; i < nf; i++) srt[i] = fs_st[2 * nf + i][j];
+		sort_u32(srt, nf);
+		bp_print("BENCH,fin,stage%d_median,%u\n", j, (unsigned)srt[nf / 2]);
+	}
+}
+
+/* adp_enc_finish per frame on the main library copy (the one the cycle table uses; no profiling marks):
+ * distribution over FS_RUNS x 200 frames, then the forced worst path (a seed every repair level fails on,
+ * so each frame runs levels 1-3 and the grid search)
+ */
+static void finish_stats_main(void)
+{
+	static uint32_t srt[FS_RUNS * 200];
+	const int nf = pv_npk < 200 ? pv_npk : 200;
+	int n = 0;
+
+	for (int pass = 0; pass < 2; pass++) {
+		n = 0;
+		for (int r = 0; r < (pass ? 1 : FS_RUNS); r++) {
+			adp_enc_init(&enc);
+			for (int k = 0; k < nf; k++, n++) {
+				memcpy(xr, &pv_in[k * ADP_FRAME_NS], sizeof(xr));
+				for (int c = 0; c < 3; c++) {
+					adp_enc_push(&enc, &xr[c * (ADP_FRAME_NS / 3)], ADP_FRAME_NS / 3);
+				}
+				if (pass) {
+					for (int i = 0; i < ADP_ORDER; i++) enc.lsfx[i] = 0.999f - 1e-4f * (float)i;
+				}
+				unsigned key = bp_irq_off();
+				uint32_t c0 = DWT->CYCCNT;
+				adp_enc_finish(&enc, pkt);
+				uint32_t c1 = DWT->CYCCNT;
+				bp_irq_on(key);
+				srt[n] = c1 - c0;
+			}
+		}
+		const uint32_t f0 = srt[0];
+		int mi = 0;
+
+		for (int i = 1; i < n; i++) mi = srt[i] > srt[mi] ? i : mi;
+		bp_print("BENCH,%s,max_at,run=%d,frame=%d,cyc=%u\n", pass ? "fin_main_forced" : "fin_main", mi / nf, mi % nf,
+			 (unsigned)srt[mi]);
+
+		sort_u32(srt, n);
+		bp_print("BENCH,%s,n=%d,p50=%u,p90=%u,p99=%u,max=%u,frame0=%u\n", pass ? "fin_main_forced" : "fin_main", n,
+			 (unsigned)srt[n / 2], (unsigned)srt[n * 9 / 10], (unsigned)srt[n * 99 / 100], (unsigned)srt[n - 1],
+			 (unsigned)f0);
+	}
 }
 
 int pbench_run(void)
@@ -180,6 +325,8 @@ int pbench_run(void)
 	rep("1enc_openloop+4dec", &s14);
 	rep("1enc_abs+4dec", &s14o);
 	split_run();
+	finish_stats();
+	finish_stats_main();
 	prof_run();
 	pmicro_run();
 	return bad;

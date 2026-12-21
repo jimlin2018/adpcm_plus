@@ -9,7 +9,7 @@
 
 #if ADP_FRAME_NS == 144
 
-const struct adp_tables adp_tab = {
+ADP_TAB_PLACE const struct adp_tables adp_tab = {
 	.version = 2U,
 	.name = "v2_w248 (frame 144, sf 3x48, window rise 248/288, LSF 33 bit, order 12, gamma 0.98, NF 0.75/0.6 tilt 0.25)",
 	.lsf_bits = { 4, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 1 },

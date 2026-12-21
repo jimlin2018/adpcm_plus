@@ -2,7 +2,11 @@
 #include <stdint.h>
 #include <cmsis_core.h>
 uint32_t pp_t[32];
+uint32_t pp_grid;   /* A -> LSF grid fallbacks */
+uint32_t pp_rep;    /* A -> LSF bracket repairs (levels 2-3) */
 #define ADP_PROF_MARK(k) (pp_t[(k)] = DWT->CYCCNT)
+#define ADP_PROF_LSF_GRID() (pp_grid++)
+#define ADP_PROF_LSF_REPAIR() (pp_rep++)
 #define adp_enc_init adp_pp_enc_init
 #define adp_enc_push adp_pp_enc_push
 #define adp_enc_push_f32 adp_pp_enc_push_f32

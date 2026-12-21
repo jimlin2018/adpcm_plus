@@ -39,6 +39,23 @@ struct adp_tables {
 	uint16_t conceal_full, fade_len, xfade_len, mute_after, fadein_len;   /* samples / packets */
 };
 
+/* Placement of adp_tab (5.2 KB at 144): by default in RAM, as initialised data (copied from flash at start-up
+ * with the rest of .data), so the per-frame table reads never wait for flash / RRAM / MRAM or a cache miss.
+ * ADP_TAB_SECTION overrides the section name (e.g. a TCM data section); ADP_TAB_IN_RAM=0 keeps it in .rodata
+ * (flash). Only the location changes, never the values or the output.
+ */
+#ifndef ADP_TAB_IN_RAM
+#define ADP_TAB_IN_RAM 1
+#endif
+#ifndef ADP_TAB_SECTION
+#define ADP_TAB_SECTION ".data.adp_tab"
+#endif
+#if ADP_TAB_IN_RAM && defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#define ADP_TAB_PLACE __attribute__((section(ADP_TAB_SECTION)))
+#else
+#define ADP_TAB_PLACE
+#endif
+
 extern const struct adp_tables adp_tab;
 
 #endif /* PODMIC_ADPCM_TABLES_H_ */

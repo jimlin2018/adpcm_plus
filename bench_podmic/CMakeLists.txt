@@ -11,6 +11,9 @@ if(NOT DEFINED FRAME)
   set(FRAME 144)
 endif()
 add_compile_definitions(ADP_FRAME_NS=${FRAME})
+if(DEFINED TAB_IN_RAM)   # -DTAB_IN_RAM=0: library tables stay in MRAM (const), 1 (library default): RAM
+  add_compile_definitions(ADP_TAB_IN_RAM=${TAB_IN_RAM})
+endif()
 target_sources(app PRIVATE src/main.c src/pbench.c src/pinst_ol.c src/pprof.c src/pmicro.c ${L}/src/podmic_adpcm.c ${L}/src/podmic_adpcm_tables_${FRAME}.c
                ${ROOT}/build/podmic/pv_data.c)
 target_include_directories(app PRIVATE ${L}/include ${L}/src)
@@ -20,8 +23,15 @@ endif()
 set_source_files_properties(src/pinst_ol.c src/pprof.c src/pmicro.c ${L}/src/podmic_adpcm.c ${L}/src/podmic_adpcm_tables_${FRAME}.c
                             PROPERTIES COMPILE_OPTIONS "${LIBOPT};-ffp-contract=off;-Wall")
 
-# profiling copy (pprof.c): code + its rodata in the cpuapp RAM; tables in MRAM
-zephyr_code_relocate(FILES src/pprof.c LOCATION APP_RAM0_TEXT_RODATA)
+# profiling copy (pprof.c): code + its rodata in the cpuapp RAM (default; -DPPROF_RAM=OFF keeps it in MRAM:
+# 0.7.4 frame 144 does not fit twice in the 32 KB, the main copy then keeps the RAM and BENCH,fin_main gives
+# the finish distribution on it)
+if(NOT DEFINED PPROF_RAM)
+  set(PPROF_RAM ON)
+endif()
+if(PPROF_RAM)
+  zephyr_code_relocate(FILES src/pprof.c LOCATION APP_RAM0_TEXT_RODATA)
+endif()
 # main library code in the same RAM, tables in MRAM behind the cache (0.7: the 32 KB RAM is full) (default; -DLIB_RAM=OFF keeps them in MRAM behind the cache,
 # where the cycles depend on the code layout and on what else ran before)
 if(NOT DEFINED LIB_RAM)

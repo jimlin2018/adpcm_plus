@@ -33,11 +33,24 @@
 #include "podmic_adpcm_tables.h"
 
 /* optional profiling hook (target benches): ADP_PROF_MARK(k) at the start of each stage */
+#ifndef ADP_PROF_LSF_GRID   /* A -> LSF fell back to the grid search (benches) */
+#define ADP_PROF_LSF_GRID() ((void)0)
+#endif
+#ifndef ADP_PROF_LSF_REPAIR /* seeded A -> LSF needed the bracket repair, levels 2-3 (benches) */
+#define ADP_PROF_LSF_REPAIR() ((void)0)
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define ADP_NOINLINE __attribute__((noinline))
+#define ADP_INLINE inline __attribute__((always_inline))   /* hot path: keep arrays in registers */
+#else
+#define ADP_NOINLINE
+#define ADP_INLINE inline
+#endif
 #ifndef ADP_PROF_MARK
 #define ADP_PROF_MARK(k) ((void)0)
 #endif
 
-#define LIB_VERSION "podmic_adpcm 0.7.3"
+#define LIB_VERSION "podmic_adpcm 0.7.4"
 #define P ADP_ORDER
 #define N ADP_FRAME_NS
 #define NQ (ADP_ORDER + 1)        /* noise-feedback history length */
@@ -201,19 +214,6 @@ static inline float cheb1(const float *c, float x)
 	return (x * b1 - b2) + c[0];
 }
 
-static inline void cheb2(const float *c, float xa, float xb, float *fa, float *fb)
-{
-	const float xa2 = 2.0f * xa, xb2 = 2.0f * xb;
-	float a0, a1 = 0.0f, a2 = 0.0f, b0, b1 = 0.0f, b2 = 0.0f;
-
-	for (int m = P / 2; m >= 1; m--) {
-		CHEB_STEP(a0, a1, a2, xa2, c[m]);
-		CHEB_STEP(b0, b1, b2, xb2, c[m]);
-	}
-	*fa = (xa * a1 - a2) + c[0];
-	*fb = (xb * b1 - b2) + c[0];
-}
-
 static inline void cheb3(const float *c, const float *x, float *f)
 {
 	const float x0 = 2.0f * x[0], x1 = 2.0f * x[1], x2 = 2.0f * x[2];
@@ -234,43 +234,9 @@ static inline int sgn_differs(float a, float b)
 	return (int)((fbits(a) ^ fbits(b)) >> 31);
 }
 
-/* root of c in (lo, hi) (w, rad) with a sign change flo / fhi: two passes of 3 interior points
- * (= 4 bisection steps), then linear interpolation
- */
-static float lsf_refine(const float *c, float lo, float hi, float flo, float fhi)
-{
-	for (int pass = 0; pass < 2; pass++) {
-		const float q = 0.25f * (hi - lo);
-		const float w[3] = { lo + q, lo + 2.0f * q, lo + 3.0f * q };
-		const float x[3] = { adp_cos(w[0]), adp_cos(w[1]), adp_cos(w[2]) };
-		float f[3];
-
-		cheb3(c, x, f);
-		if (sgn_differs(flo, f[0])) {
-			hi = w[0];
-			fhi = f[0];
-		} else if (sgn_differs(f[0], f[1])) {
-			lo = w[0];
-			flo = f[0];
-			hi = w[1];
-			fhi = f[1];
-		} else if (sgn_differs(f[1], f[2])) {
-			lo = w[1];
-			flo = f[1];
-			hi = w[2];
-			fhi = f[2];
-		} else {
-			lo = w[2];
-			flo = f[2];
-		}
-	}
-	return lo + (hi - lo) * (flo / (flo - fhi));
-}
-
 /* A -> LSF (rad, ascending). P'(z) = P(z) / (1 + z^-1), Q'(z) = Q(z) / (1 - z^-1) are symmetric of
- * order P; their roots on (0, pi) interlace (P', Q', P', ...) and are the LSFs. One pass over a coarse
- * grid (every 2nd point of adp_tab.grid_cos, two points per evaluation) of the polynomial whose root
- * comes next. 0 ok, -1 root count wrong.
+ * order P; their roots on (0, pi) interlace (P', Q', P', ...) and are the LSFs. As series in x = cos w
+ * (Chebyshev, degree P/2): cc[0] P', cc[1] Q'.
  */
 static void lsf_polys(const float *a, float cc[2][P / 2 + 1])
 {
@@ -295,75 +261,6 @@ static void lsf_polys(const float *a, float cc[2][P / 2 + 1])
 	}
 }
 
-static int a2lsf(const float *a, float *lsf)
-{
-	float cc[2][P / 2 + 1];
-	const float H = PI_F / (float)ADP_GRID;
-	int n = 0;
-
-	lsf_polys(a, cc);
-	int i0 = 0;                                  /* grid index of the interval start */
-	float w0 = 0.0f;                             /* interval start (w): grid point or the last root */
-	float f0 = cheb1(cc[0], adp_tab.grid_cos[0]);
-
-	while (i0 < ADP_GRID && n < P) {
-		const float *c = cc[n & 1];
-		const int i1 = i0 + 2, i2 = i0 + 4 <= ADP_GRID ? i0 + 4 : i1;
-		float f1, f2;
-
-		cheb2(c, adp_tab.grid_cos[i1], adp_tab.grid_cos[i2], &f1, &f2);
-		int ie;
-		float fe, fs;
-
-		if (sgn_differs(f0, f1)) {
-			ie = i1;
-			fe = f1;
-			fs = f0;
-		} else if (i2 != i1 && sgn_differs(f1, f2)) {
-			w0 = H * (float)i1;
-			fs = f1;
-			ie = i2;
-			fe = f2;
-		} else {
-			i0 = i2;
-			w0 = H * (float)i2;
-			f0 = f2;
-			continue;
-		}
-		/* root of c in (w0, ie); then the other polynomial may also have its root before ie */
-		float r = lsf_refine(c, w0, H * (float)ie, fs, fe);
-
-		lsf[n++] = r;
-		while (n < P) {
-			const float *c2 = cc[n & 1];
-			const float xr = adp_cos(r);
-			float fr, fg;
-
-			cheb2(c2, xr, adp_tab.grid_cos[ie], &fr, &fg);
-			if (!sgn_differs(fr, fg) || !(r < H * (float)ie)) {
-				i0 = ie;
-				w0 = H * (float)ie;
-				f0 = fg;
-				break;
-			}
-			r = lsf_refine(c2, r, H * (float)ie, fr, fg);
-			lsf[n++] = r;
-		}
-		if (n >= P) {
-			break;
-		}
-	}
-	if (n != P) {
-		return -1;
-	}
-	for (int i = 1; i < P; i++) {
-		if (!(lsf[i] > lsf[i - 1])) {
-			return -1;
-		}
-	}
-	return 0;
-}
-
 /* acos(x), x in [-1, 1]: R(t) = asin(sqrt t) / sqrt t on [0, 1/4] by a degree-5 polynomial (own fit,
  * max error 3.4e-7 rad in float); |x| >= 1/2: 2 sqrt(z) R(z), z = (1 - |x|) / 2; else pi/2 - x R(x^2)
  */
@@ -373,7 +270,7 @@ static inline float acos_r(float t)
 		t * 0.0426902287f))));
 }
 
-static float adp_acos(float x)
+static ADP_INLINE float adp_acos_i(float x)
 {
 	const float ax = x < 0.0f ? -x : x;
 
@@ -389,7 +286,7 @@ static float adp_acos(float x)
  * 4 bisection steps, 4 Illinois (regula falsi, the end kept twice has its value halved) steps, then linear
  * interpolation
  */
-static void lsf_root3(const float *c, float *lo, float *hi, float *flo, float *fhi, float *r)
+static ADP_INLINE void lsf_root3_i(const float *c, float *lo, float *hi, float *flo, float *fhi, float *r)
 {
 	int side[3] = { 0, 0, 0 };
 
@@ -416,12 +313,121 @@ static void lsf_root3(const float *c, float *lo, float *hi, float *flo, float *f
 	}
 }
 
-/* A -> LSF seeded by the previous frame's roots xu = cos(LSF) (descending in (-1, 1)), search in x: root i
- * (of P' for even i, Q' for odd i) between xu[i-1] and xu[i+1], xu[-1] = 1, xu[P] = -1. The brackets of one
- * polynomial do not overlap and it has exactly P/2 roots in (-1, 1), so a sign change over each of its
- * brackets means exactly one root in each. Writes the LSF (rad) and the roots in x. 0 ok, -1 a bracket
- * without a sign change or LSF not ascending (then a2lsf).
+/* out-of-line copies for the rare paths (repair levels, grid search); the level-1 path inlines the _i forms */
+static ADP_NOINLINE float adp_acos(float x)
+{
+	return adp_acos_i(x);
+}
+
+static ADP_NOINLINE void lsf_root3(const float *c, float *lo, float *hi, float *flo, float *fhi, float *r)
+{
+	lsf_root3_i(c, lo, hi, flo, fhi, r);
+}
+
+/* roots of both polynomials from a partition x[0..np-1] of [-1, 1] (descending, x[0] = 1, x[np-1] = -1),
+ * fv[pz][k] = polynomial pz at x[k]. A polynomial of degree P/2 in x that changes sign over exactly P/2
+ * intervals has exactly one root in each of them. 0 ok, -1 sign change count wrong or LSF not ascending.
  */
+#define LSF_NPT_MAX (2 * (P + 2) - 1)
+
+
+static int lsf_from_pts(const float cc[2][P / 2 + 1], const float *x, const float fv[2][LSF_NPT_MAX], int np,
+			float *lsf, float *xr)
+{
+	for (int pz = 0; pz < 2; pz++) {
+		float lo[P / 2], hi[P / 2], flo[P / 2], fhi[P / 2], r[P / 2];
+		int n = 0;
+
+		for (int k = 0; k + 1 < np; k++) {
+			if (sgn_differs(fv[pz][k], fv[pz][k + 1])) {
+				if (n == P / 2) {
+					return -1;
+				}
+				lo[n] = x[k];
+				hi[n] = x[k + 1];
+				flo[n] = fv[pz][k];
+				fhi[n] = fv[pz][k + 1];
+				n++;
+			}
+		}
+		if (n != P / 2) {
+			return -1;
+		}
+		for (int g = 0; g < P / 2; g += 3) {
+			lsf_root3(cc[pz], lo + g, hi + g, flo + g, fhi + g, r + g);
+		}
+		for (int j = 0; j < P / 2; j++) {
+			xr[pz + 2 * j] = r[j];
+			lsf[pz + 2 * j] = adp_acos(r[j]);
+		}
+	}
+	for (int i = 1; i < P; i++) {
+		if (!(lsf[i] > lsf[i - 1])) {
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* polynomial c at the n points x[0], x[s], x[2s], ... -> f[0], f[s], ... (groups of 3) */
+static void cheb_pts(const float *c, const float *x, float *f, int n, int s)
+{
+	int k = 0;
+
+	for (; k + 3 <= n; k += 3) {
+		const float xx[3] = { x[k * s], x[(k + 1) * s], x[(k + 2) * s] };
+		float ff[3];
+
+		cheb3(c, xx, ff);
+		f[k * s] = ff[0];
+		f[(k + 1) * s] = ff[1];
+		f[(k + 2) * s] = ff[2];
+	}
+	for (; k < n; k++) {
+		f[k * s] = cheb1(c, x[k * s]);
+	}
+}
+
+/* A -> LSF seeded by the previous frame's roots xu = cos(LSF) (descending in (-1, 1)), search in x.
+ * Level 1: root i (of P' for even i, Q' for odd i) between xu[i-1] and xu[i+1], xu[-1] = 1, xu[P] = -1 (7
+ * points per polynomial). The brackets of one polynomial do not overlap and it has exactly P/2 roots in
+ * (-1, 1), so a sign change over each of its brackets means exactly one root in each.
+ * Level 2 (a root moved past a neighbouring seed): both polynomials on all P + 2 points. Level 3: also the
+ * midpoints (2 P + 3 points). Writes the LSF (rad) and the roots in x. 0 ok, -1 no level found all roots
+ * (then a2lsf_grid).
+ */
+/* levels 2-3 of a2lsf_seed (rare: kept out of line so the level-1 path stays as compact as before) */
+static ADP_NOINLINE int a2lsf_repair(const float cc[2][P / 2 + 1], const float *b, const float *fb,
+						   float *lsf, float *xr)
+{
+	float fv[2][LSF_NPT_MAX], x2[LSF_NPT_MAX], f2[2][LSF_NPT_MAX];
+
+	ADP_PROF_LSF_REPAIR();
+	/* level 2: both polynomials on all P + 2 points */
+	for (int i = 0; i < P + 2; i++) {
+		fv[i & 1][i] = fb[i];
+	}
+	for (int pz = 0; pz < 2; pz++) {
+		cheb_pts(cc[pz], b + (pz ^ 1), fv[pz] + (pz ^ 1), P / 2 + 1, 2);
+	}
+	if (lsf_from_pts(cc, b, fv, P + 2, lsf, xr) == 0) {
+		return 0;
+	}
+	/* level 3: and the midpoints */
+	for (int k = 0; k < P + 2; k++) {
+		x2[2 * k] = b[k];
+		f2[0][2 * k] = fv[0][k];
+		f2[1][2 * k] = fv[1][k];
+	}
+	for (int k = 0; k < P + 1; k++) {
+		x2[2 * k + 1] = 0.5f * (b[k] + b[k + 1]);
+	}
+	for (int pz = 0; pz < 2; pz++) {
+		cheb_pts(cc[pz], x2 + 1, f2[pz] + 1, P + 1, 2);
+	}
+	return lsf_from_pts(cc, x2, f2, LSF_NPT_MAX, lsf, xr);
+}
+
 static int a2lsf_seed(const float *a, const float *xu, float *lsf, float *xr)
 {
 	float cc[2][P / 2 + 1], b[P + 2], fb[P + 2];
@@ -445,7 +451,7 @@ static int a2lsf_seed(const float *a, const float *xu, float *lsf, float *xr)
 	}
 	for (int i = 0; i < P; i++) {
 		if (!sgn_differs(fb[i], fb[i + 2])) {
-			return -1;
+			return a2lsf_repair(cc, b, fb, lsf, xr);
 		}
 	}
 	for (int pz = 0; pz < 2; pz++) {
@@ -460,11 +466,69 @@ static int a2lsf_seed(const float *a, const float *xu, float *lsf, float *xr)
 				flo[j] = fb[i];
 				fhi[j] = fb[i + 2];
 			}
-			lsf_root3(cc[pz], lo, hi, flo, fhi, r);
+			lsf_root3_i(cc[pz], lo, hi, flo, fhi, r);
 			for (int j = 0; j < 3; j++) {
 				xr[pz + 6 * g + 2 * j] = r[j];
-				lsf[pz + 6 * g + 2 * j] = adp_acos(r[j]);
+				lsf[pz + 6 * g + 2 * j] = adp_acos_i(r[j]);
 			}
+		}
+	}
+	for (int i = 1; i < P; i++) {
+		if (!(lsf[i] > lsf[i - 1])) {
+			return a2lsf_repair(cc, b, fb, lsf, xr);
+		}
+	}
+	return 0;
+}
+
+/* A -> LSF without a usable seed: both polynomials on every 2nd point of adp_tab.grid_cos (ADP_GRID / 2 + 1
+ * points, 3 per evaluation), sign changes as brackets (at most P/2 per polynomial), lsf_root3. Fixed work
+ * apart from the early exit. 0 ok, -1 a polynomial with a root count other than P/2 in the brackets (two
+ * roots closer than the grid step) or LSF not ascending.
+ */
+static int a2lsf_grid(const float *a, float *lsf, float *xr)
+{
+	float cc[2][P / 2 + 1];
+
+	lsf_polys(a, cc);
+	for (int pz = 0; pz < 2; pz++) {
+		float lo[P / 2], hi[P / 2], flo[P / 2], fhi[P / 2], r[P / 2];
+		float xp = adp_tab.grid_cos[0], fp = cheb1(cc[pz], xp);
+		int n = 0;
+
+		for (int i = 2; i <= ADP_GRID; i += 6) {
+			float x[3], f[3];
+
+			for (int j = 0; j < 3; j++) {   /* past the end: repeat the last point (no sign change) */
+				const int ii = i + 2 * j <= ADP_GRID ? i + 2 * j : ADP_GRID;
+
+				x[j] = adp_tab.grid_cos[ii];
+			}
+			cheb3(cc[pz], x, f);
+			for (int j = 0; j < 3; j++) {
+				if (sgn_differs(fp, f[j])) {
+					if (n == P / 2) {
+						return -1;
+					}
+					lo[n] = xp;
+					hi[n] = x[j];
+					flo[n] = fp;
+					fhi[n] = f[j];
+					n++;
+				}
+				xp = x[j];
+				fp = f[j];
+			}
+		}
+		if (n != P / 2) {
+			return -1;
+		}
+		for (int g = 0; g < P / 2; g += 3) {
+			lsf_root3(cc[pz], lo + g, hi + g, flo + g, fhi + g, r + g);
+		}
+		for (int j = 0; j < P / 2; j++) {
+			xr[pz + 2 * j] = r[j];
+			lsf[pz + 2 * j] = adp_acos(r[j]);
 		}
 	}
 	for (int i = 1; i < P; i++) {
@@ -708,10 +772,20 @@ static void conceal_run(const float *a, float *y, int n)
 
 /* ------------------------------------------------------------------ encoder */
 
+/* root search seed without a previous frame: the LSF mean (frame 0, after a failed analysis) */
+static void enc_seed_mean(adp_enc_t *h)
+{
+	for (int i = 0; i < P; i++) {
+		h->lsfx[i] = adp_cos(adp_tab.lsf_mean[i]);
+	}
+	h->lsfx_ok = 1;
+}
+
 void adp_enc_init(adp_enc_t *h)
 {
 	memset(h, 0, sizeof(*h));
 	syn_reset(&h->s);
+	enc_seed_mean(h);
 }
 
 void adp_enc_reset(adp_enc_t *h)
@@ -953,14 +1027,11 @@ int adp_enc_finish(adp_enc_t *h, uint8_t out[ADP_PKT_BYTES])
 	ADP_PROF_MARK(2);   /* Levinson done */
 	if (ok && h->lsfx_ok && a2lsf_seed(a, h->lsfx, lsf, xr) == 0) {
 		memcpy(h->lsfx, xr, sizeof(h->lsfx));
-	} else if (ok && a2lsf(a, lsf) == 0) {
-		h->lsfx_ok = 1;
-		for (int i = 0; i < P; i++) {
-			h->lsfx[i] = adp_cos(lsf[i]);
-		}
+	} else if (ok && (ADP_PROF_LSF_GRID(), a2lsf_grid(a, lsf, xr) == 0)) {
+		memcpy(h->lsfx, xr, sizeof(h->lsfx));
 	} else {
 		ok = 0;
-		h->lsfx_ok = 0;
+		enc_seed_mean(h);
 	}
 	ADP_PROF_MARK(3);   /* A -> LSF done */
 	if (!ok) {
@@ -1129,6 +1200,52 @@ void adp_decode_f32(adp_dec_t *h, const uint8_t *in, float out[ADP_FRAME_NS])
 	h->fgain = 1.0f;
 	h->first = 0;
 	memcpy(y, h->s.y, sizeof(h->s.y));
+#if ADP_SF_LEN % 12 == 0
+	/* Synthesis with the 12 history values held in registers, renamed every step (unrolled by
+	 * 12, SL = 48 = 4 x 12): PRED12's exact expression and order, bit-exact; only the 12 reloads
+	 * of y[-1..-12] per sample are gone (nRF54LM20 M33: -5 % of 4 decodes). Other block
+	 * lengths (frame 120: SL = 40) keep the plain loop below.
+	 */
+	{
+		float y1 = y[P - 1], y2 = y[P - 2], y3 = y[P - 3], y4 = y[P - 4], y5 = y[P - 5], y6 = y[P - 6];
+		float y7 = y[P - 7], y8 = y[P - 8], y9 = y[P - 9], y10 = y[P - 10], y11 = y[P - 11];
+		float y12 = y[P - 12];
+
+		for (int b = 0; b < ADP_NSUB; b++) {
+			const float g = adp_exp2(sf_log2(sfi[b]));
+			const float *lv = adp_tab.lev_signed, *A = h->s.a[b];
+			const float a0 = A[0], a1 = A[1], a2 = A[2], a3 = A[3], a4 = A[4], a5 = A[5];
+			const float a6 = A[6], a7 = A[7], a8 = A[8], a9 = A[9], a10 = A[10], a11 = A[11];
+			int ej = 0, i = 0;
+
+#define ADP_RSTEP(Y1, Y2, Y3, Y4, Y5, Y6, Y7, Y8, Y9, Y10, Y11, Y12) do { \
+		const int n0_ = b * SL + i; \
+		const int id_ = idx[n0_]; \
+		const float dq_ = lv[id_] * (g * adp_tab.env_tab[ej + ADP_ENV_J]); \
+		Y12 = clamp2(((((a0 * Y1 + a4 * Y5) + a8 * Y9) + ((a1 * Y2 + a5 * Y6) + a9 * Y10)) + \
+			      (((a2 * Y3 + a6 * Y7) + a10 * Y11) + ((a3 * Y4 + a7 * Y8) + a11 * Y12))) + dq_); \
+		y[P + n0_] = Y12; \
+		ej = fine_step(ej, id_ & 15); \
+		i++; \
+	} while (0)
+			while (i < SL) {
+				ADP_RSTEP(y1, y2, y3, y4, y5, y6, y7, y8, y9, y10, y11, y12);
+				ADP_RSTEP(y12, y1, y2, y3, y4, y5, y6, y7, y8, y9, y10, y11);
+				ADP_RSTEP(y11, y12, y1, y2, y3, y4, y5, y6, y7, y8, y9, y10);
+				ADP_RSTEP(y10, y11, y12, y1, y2, y3, y4, y5, y6, y7, y8, y9);
+				ADP_RSTEP(y9, y10, y11, y12, y1, y2, y3, y4, y5, y6, y7, y8);
+				ADP_RSTEP(y8, y9, y10, y11, y12, y1, y2, y3, y4, y5, y6, y7);
+				ADP_RSTEP(y7, y8, y9, y10, y11, y12, y1, y2, y3, y4, y5, y6);
+				ADP_RSTEP(y6, y7, y8, y9, y10, y11, y12, y1, y2, y3, y4, y5);
+				ADP_RSTEP(y5, y6, y7, y8, y9, y10, y11, y12, y1, y2, y3, y4);
+				ADP_RSTEP(y4, y5, y6, y7, y8, y9, y10, y11, y12, y1, y2, y3);
+				ADP_RSTEP(y3, y4, y5, y6, y7, y8, y9, y10, y11, y12, y1, y2);
+				ADP_RSTEP(y2, y3, y4, y5, y6, y7, y8, y9, y10, y11, y12, y1);
+			}
+#undef ADP_RSTEP
+		}
+	}
+#else
 	for (int b = 0; b < ADP_NSUB; b++) {
 		const float g = adp_exp2(sf_log2(sfi[b]));
 		const float *lv = adp_tab.lev_signed;
@@ -1146,6 +1263,7 @@ void adp_decode_f32(adp_dec_t *h, const uint8_t *in, float out[ADP_FRAME_NS])
 			ej = fine_step(ej, id & 15);
 		}
 	}
+#endif
 	memcpy(h->s.y, y + N, sizeof(h->s.y));
 	memcpy(out, y + P, sizeof(float) * N);
 	ADP_PROF_MARK(23);   /* synthesis done */
