@@ -215,6 +215,8 @@ int main(int argc, char **argv)
 		fwrite(p, ADP_PKT_BYTES, (size_t)npk, f);
 		fclose(f);
 		printf("%s: %ld packets\n", adp_version(), npk);
+		free(p);
+		free(x);
 		return 0;
 	}
 	if (argc >= 4 && !strcmp(argv[1], "dec")) {
@@ -226,6 +228,9 @@ int main(int argc, char **argv)
 
 		wav_write(argv[3], y, npk * ADP_FRAME_NS);
 		printf("%s: %ld packets\n", adp_version(), npk);
+		free(y);
+		free(loss);
+		free(p);
 		return 0;
 	}
 	if (argc >= 5 && !strcmp(argv[1], "check")) {
@@ -264,8 +269,14 @@ int main(int argc, char **argv)
 			int16_t *yl = decode_all(r, rp, loss);
 
 			bad |= cmp_pcm("decoder (loss pattern)", yl, rp * ADP_FRAME_NS, argv[6]);
+			free(yl);
+			free(loss);
 		}
 		printf("%s\n", bad ? "FAIL" : "PASS");
+		free(y);
+		free(r);
+		free(p);
+		free(x);
 		return bad;
 	}
 	fprintf(stderr, "usage: see the top of adp_tool.c\n");

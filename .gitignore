@@ -32,3 +32,4 @@ build/
 deliver/*/vectors/**/*.adp
 deliver/*/test/adp_tool
 deliver/*/test/adp_tool_*
+deliver/podmic_adpcm_v2/test/build_*/

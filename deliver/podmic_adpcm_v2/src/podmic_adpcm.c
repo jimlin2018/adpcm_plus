@@ -37,7 +37,7 @@
 #define ADP_PROF_MARK(k) ((void)0)
 #endif
 
-#define LIB_VERSION "podmic_adpcm 0.7.2"
+#define LIB_VERSION "podmic_adpcm 0.7.3"
 #define P ADP_ORDER
 #define N ADP_FRAME_NS
 #define NQ (ADP_ORDER + 1)        /* noise-feedback history length */
@@ -505,7 +505,7 @@ static inline int32_t q30(float v)
 static void lsf_poly(const int32_t *b, int64_t c[P / 2 + 1])
 {
 	c[0] = (int64_t)1 << QC;
-	c[1] = (int64_t)b[0] << (QC - 30);
+	c[1] = (int64_t)b[0] * ((int64_t)1 << (QC - 30));   /* not <<: b[0] < 0 */
 	c[2] = c[0];
 	for (int j = 1; j < P / 2; j++) {
 		const int K = j + 1;   /* new middle index (new degree 2K) */
@@ -841,7 +841,7 @@ static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, in
                                                                                   \
 		_Pragma("GCC unroll 8") for (int j = 0; j < L; j++)               \
 			acc[j] = c[j];                                            \
-		for (int i = i0; i < i1; i += 4) {                                \
+		for (int i = i0 < k ? k : i0; i < i1; i += 4) {                   \
 			const float *u = &wx[i - k];                              \
 			float v[4], w[L + 3];                                     \
                                                                                   \
@@ -859,11 +859,15 @@ static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, in
 AC_BLOCK(ac_block8, 8)
 AC_BLOCK(ac_block5, 5)
 
-/* autocorrelation over i in [i0, i1), i1 - i0 divisible by 4, i0 >= 8 or the frame's first range */
+/* autocorrelation over i in [i0, i1), i1 - i0 divisible by 4, i0 >= 8 or the frame's first range.
+ * Each block starts at max(i0, k) itself (lag k needs no samples below i = k): i0 is passed unchanged.
+ * Do not pass an expression of i0 here: gcc 15.2 -O2/-O3 IPA-CP derived i0 == 8 for all calls of
+ * the ac_block5 clone from the argument "i0 < 8 ? 8 : i0" and miscompiled the second range (0.7.3).
+ */
 static void ac_range(const float *wx, int i0, int i1, float *acc)
 {
 	ac_block8(wx, 0, i0, i1, acc);
-	ac_block5(wx, 8, i0 < 8 ? 8 : i0, i1, acc + 8);
+	ac_block5(wx, 8, i0, i1, acc + 8);
 }
 
 /* the same, one sample at a time (the last < 4 samples of a frame) */
