@@ -59,6 +59,9 @@ struct adp_syn {
 	float lsf_prev[ADP_ORDER];
 };
 
+/* adaptive tonal noise shaping in the encoder (frame 144 only; no side info, decoder unaffected) */
+#define ADP_TONAL_SHAPE (ADP_FRAME_NS == 144)
+
 #define ADP_AC_PAD     8          /* zeros in front of the windowed buffer (autocorrelation) */
 
 typedef struct {
@@ -71,6 +74,11 @@ typedef struct {
 	uint32_t n_pkt, lsf_fail;
 	uint16_t n_in, n_ac;              /* samples pushed into the current frame / autocorrelation done up to */
 	uint8_t lsfx_ok;                  /* lsfx valid */
+#if ADP_TONAL_SHAPE
+	uint8_t tn_on;                    /* adaptive tonal noise shaping engaged (hysteresis state) */
+	uint8_t tn_run;                   /* consecutive frames towards entering (off) / leaving (on) */
+	uint32_t n_tonal;                 /* statistics: frames coded with tonal shaping (t > 0) */
+#endif
 } adp_enc_t;
 
 typedef struct {

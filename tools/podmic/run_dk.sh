@@ -5,7 +5,7 @@
 set -e
 TAG=${1:?tag}; shift
 FRAME=${FRAME:-144}; PB=$([ $FRAME = 144 ] && echo 96 || echo 81)
-A=/home/jim/adpcm_plus; L=$A/deliver/podmic_adpcm_v2; O=$A/out/podmic_opt/$TAG
+A=/home/jim/adpcm_plus; L=${LIBDIR:-$A/deliver/podmic_adpcm_v2}; O=$A/out/podmic_opt/$TAG
 mkdir -p $O
 cd $L/test && make -s all && timeout 300 make -s check > $O/check.txt 2>&1; echo "host PASS count: $(grep -c '^PASS' $O/check.txt) / 8"
 T=$L/test/adp_tool_$FRAME
@@ -30,7 +30,7 @@ with open('$A/build/podmic/pv_data.c','w') as f:
     f.write("/* first %d packets of vectors/f%d/v1_speechlike + loss pattern (generated) */\n#include <stdint.h>\nconst int pv_npk = %d;\n"%(NP,F,NP))
     for a in [("pv_in","int16_t",x),("pv_pkt","uint8_t",pk),("pv_dec","int16_t",y),("pv_dec_loss","int16_t",yl),("pv_loss","uint8_t",loss)]: f.write(arr(*a))
 PY
-bash $A/bench_podmic/build_dk.sh -DFRAME=$FRAME "$@" > $O/build.log 2>&1; grep -q "RC=0" $O/build.log || { echo BUILD FAIL; grep -E "error|Error" $O/build.log | head -20; exit 1; }
+bash $A/bench_podmic/build_dk.sh -DFRAME=$FRAME -DLIBDIR=$L "$@" > $O/build.log 2>&1; grep -q "RC=0" $O/build.log || { echo BUILD FAIL; grep -E "error|Error" $O/build.log | head -20; exit 1; }
 H=$A/build/podmic_dk/zephyr/zephyr.hex
 echo "flash $(date '+%F %T') $(sha256sum $H | cut -c1-16) frame $FRAME" | tee $O/flash.txt
 timeout 300 python3 $A/tools/bench_dk.py flash $H > $O/flash.log 2>&1 || { echo FLASH FAIL; tail -20 $O/flash.log; exit 1; }

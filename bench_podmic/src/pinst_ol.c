@@ -13,4 +13,4 @@
 #define adp_enc_push adp_ol_enc_push
 #define adp_enc_push_f32 adp_ol_enc_push_f32
 #define adp_enc_finish adp_ol_enc_finish
-#include "../../deliver/podmic_adpcm_v2/src/podmic_adpcm.c"
+#include "podmic_adpcm.c"   /* from ${L}/src (CMake include path; LIBDIR selects the tree) */

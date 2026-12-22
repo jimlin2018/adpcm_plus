@@ -50,7 +50,7 @@
 #define ADP_PROF_MARK(k) ((void)0)
 #endif
 
-#define LIB_VERSION "podmic_adpcm 0.7.4"
+#define LIB_VERSION "podmic_adpcm 0.8.0"
 #define P ADP_ORDER
 #define N ADP_FRAME_NS
 #define NQ (ADP_ORDER + 1)        /* noise-feedback history length */
@@ -746,6 +746,7 @@ static inline int quant(float u)
 	return (int)((ub >> 31) & (au != 0U)) << 4 | m;
 }
 
+#if ADP_FINE_ADAPT
 /* envelope = 2^sfq x 2^(ej / 100), ej = in-block offset (integer, clamped to +-fine_clamp_i) */
 static inline int fine_step(int ej, int mag)
 {
@@ -753,6 +754,16 @@ static inline int fine_step(int ej, int mag)
 
 	return j > c ? c : (j < -c ? -c : j);
 }
+#define ENV_G(g, ej) ((g) * adp_tab.env_tab[(ej) + ADP_ENV_J])
+#define ENV_I(gi, ej) ((gi) * adp_tab.inv_tab[(ej) + ADP_ENV_J])
+#define FINE_STEP(ej, m) ((ej) = fine_step((ej), (m)))
+#else
+/* no in-block adaptation: the envelope is the block scale factor (the same values as an offset that stays 0:
+ * 2^0 = 1 exactly) */
+#define ENV_G(g, ej) ((void)(ej), (g))
+#define ENV_I(gi, ej) ((void)(ej), (gi))
+#define FINE_STEP(ej, m) ((void)(ej), (void)(m))
+#endif
 
 static inline float sf_log2(int q)
 {
@@ -801,17 +812,89 @@ struct encbuf {
 	float e[NQ + N];         /* noise-feedback state eps */
 };
 
-static void nf_design(struct encbuf *w, const float *a)
+#if ADP_TONAL_SHAPE
+/* Adaptive tonal noise shaping (encoder only, no side info; frame 144).
+ * Detector: the narrowest gap between neighbouring unquantized LSFs of the frame (a pure tone puts two LSF
+ * roots almost on top of each other). Calibrated on speech / music / field recordings (narrowest gap of any
+ * frame >= 0.042 rad) and tones (median 0.037..0.065, floor 0.029 rad).
+ * Hysteresis: off -> on after TN_RUN_ON consecutive frames with gap < TN_GAP_ON; on -> off after TN_RUN_OFF
+ * consecutive frames with gap >= TN_GAP_OFF (or failed analysis). While on, the shaping amount is
+ * t = (TN_GAP_ON - gap) / (TN_GAP_ON - TN_GAP_FULL) clipped to [0, 1]; while off t = 0. t = 0 gives exactly
+ * the table noise feedback; t = 1 the tonal setting g1 TN_G1, g2 TN_G2, tilt TN_TILT. */
+#define TN_GAP_ON   0.040f
+#define TN_GAP_FULL 0.032f
+#define TN_GAP_OFF  0.045f
+#define TN_RUN_ON   3
+#define TN_RUN_OFF  3
+#define TN_G1       0.85f
+#define TN_G2       0.6f
+#define TN_TILT     0.1f
+
+static float tonal_amount(adp_enc_t *h, int ok, const float *lsf)
+{
+	float gap = 9.0f, t;
+
+	if (ok) {
+		for (int i = 1; i < P; i++) {
+			const float g = lsf[i] - lsf[i - 1];
+
+			gap = g < gap ? g : gap;
+		}
+	}
+	if (!h->tn_on) {
+		h->tn_run = gap < TN_GAP_ON ? (uint8_t)(h->tn_run + 1) : 0;
+		if (h->tn_run >= TN_RUN_ON) {
+			h->tn_on = 1;
+			h->tn_run = 0;
+		}
+	} else {
+		h->tn_run = gap >= TN_GAP_OFF ? (uint8_t)(h->tn_run + 1) : 0;
+		if (h->tn_run >= TN_RUN_OFF) {
+			h->tn_on = 0;
+			h->tn_run = 0;
+		}
+	}
+	if (!h->tn_on) {
+		return 0.0f;
+	}
+	t = (TN_GAP_ON - gap) / (TN_GAP_ON - TN_GAP_FULL);
+	t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+	h->n_tonal += t > 0.0f;
+	return t;
+}
+#endif
+
+/* noise feedback filters from A(z): nb = a_k g2^k, nk = C1(z) (1 - tilt z^-1) with C1 = a_k g1^k.
+ * t > 0 (frame 144 tonal shaping) blends the weights towards the tonal setting; t = 0 is the table setting. */
+static void nf_design(struct encbuf *w, const float *a, float t)
 {
 	float c1[P + 1];
+#if ADP_TONAL_SHAPE
+	float p1 = 1.0f, p2 = 1.0f;
+	const float tilt = t > 0.0f ? adp_tab.nf_tilt + t * (TN_TILT - adp_tab.nf_tilt) : adp_tab.nf_tilt;
+#else
+	const float tilt = adp_tab.nf_tilt;
+
+	(void)t;
+#endif
 
 	c1[0] = 1.0f;
 	for (int k = 1; k <= P; k++) {
-		w->nb[k - 1] = -a[k - 1] * adp_tab.nf_g2_pow[k - 1];
-		c1[k] = -a[k - 1] * adp_tab.nf_g1_pow[k - 1];
+		float w1 = adp_tab.nf_g1_pow[k - 1], w2 = adp_tab.nf_g2_pow[k - 1];
+
+#if ADP_TONAL_SHAPE
+		p1 *= TN_G1;
+		p2 *= TN_G2;
+		if (t > 0.0f) {
+			w1 = w1 + t * (p1 - w1);
+			w2 = w2 + t * (p2 - w2);
+		}
+#endif
+		w->nb[k - 1] = -a[k - 1] * w2;
+		c1[k] = -a[k - 1] * w1;
 	}
 	for (int k = 1; k <= P + 1; k++) {
-		w->nk[k - 1] = (k <= P ? c1[k] : 0.0f) - adp_tab.nf_tilt * c1[k - 1];
+		w->nk[k - 1] = (k <= P ? c1[k] : 0.0f) - tilt * c1[k - 1];
 	}
 }
 
@@ -877,19 +960,19 @@ static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, in
 				fq1 += nb[j] * qv;
 			}
 		}
-		float env = g * adp_tab.env_tab[ej + ADP_ENV_J];
-		float inv = gi * adp_tab.inv_tab[ej + ADP_ENV_J];
+		float env = ENV_G(g, ej);
+		float inv = ENV_I(gi, ej);
 		const int id0 = enc_one(xs[0], ps[0], ae0, fq0, fe0, env, inv, &err, &e[0], &q[0]);
 
-		ej = fine_step(ej, id0 & 15);
+		FINE_STEP(ej, id0 & 15);
 		ae1 += a[0] * e[0];
 		fe1 += nk[0] * e[0];
 		fq1 += nb[0] * q[0];
-		env = g * adp_tab.env_tab[ej + ADP_ENV_J];
-		inv = gi * adp_tab.inv_tab[ej + ADP_ENV_J];
+		env = ENV_G(g, ej);
+		inv = ENV_I(gi, ej);
 		const int id1 = enc_one(xs[1], ps[1], ae1, fq1, fe1, env, inv, &err, &e[1], &q[1]);
 
-		ej = fine_step(ej, id1 & 15);
+		FINE_STEP(ej, id1 & 15);
 		if (ix != NULL) {
 			ix[i] = (uint8_t)id0;
 			ix[i + 1] = (uint8_t)id1;
@@ -1039,7 +1122,11 @@ int adp_enc_finish(adp_enc_t *h, uint8_t out[ADP_PKT_BYTES])
 		memcpy(lsf, h->s.lsf_prev, sizeof(lsf));
 		lsf2a(lsf, a);
 	}
-	nf_design(&w, a);
+#if ADP_TONAL_SHAPE
+	nf_design(&w, a, tonal_amount(h, ok, lsf));
+#else
+	nf_design(&w, a, 0.0f);
+#endif
 	/* LSF: nearest level per coefficient around the mean */
 	for (int i = 0; i < P; i++) {
 		const float r = lsf[i] - adp_tab.lsf_mean[i];
@@ -1221,11 +1308,11 @@ void adp_decode_f32(adp_dec_t *h, const uint8_t *in, float out[ADP_FRAME_NS])
 #define ADP_RSTEP(Y1, Y2, Y3, Y4, Y5, Y6, Y7, Y8, Y9, Y10, Y11, Y12) do { \
 		const int n0_ = b * SL + i; \
 		const int id_ = idx[n0_]; \
-		const float dq_ = lv[id_] * (g * adp_tab.env_tab[ej + ADP_ENV_J]); \
+		const float dq_ = lv[id_] * ENV_G(g, ej); \
 		Y12 = clamp2(((((a0 * Y1 + a4 * Y5) + a8 * Y9) + ((a1 * Y2 + a5 * Y6) + a9 * Y10)) + \
 			      (((a2 * Y3 + a6 * Y7) + a10 * Y11) + ((a3 * Y4 + a7 * Y8) + a11 * Y12))) + dq_); \
 		y[P + n0_] = Y12; \
-		ej = fine_step(ej, id_ & 15); \
+		FINE_STEP(ej, id_ & 15); \
 		i++; \
 	} while (0)
 			while (i < SL) {
@@ -1257,10 +1344,10 @@ void adp_decode_f32(adp_dec_t *h, const uint8_t *in, float out[ADP_FRAME_NS])
 			const int n0 = b * SL + i;
 			float *yp = &y[P + n0];
 			const int id = idx[n0];
-			const float dq = lv[id] * (g * adp_tab.env_tab[ej + ADP_ENV_J]);
+			const float dq = lv[id] * ENV_G(g, ej);
 
 			yp[0] = clamp2(PRED12(al, yp) + dq);
-			ej = fine_step(ej, id & 15);
+			FINE_STEP(ej, id & 15);
 		}
 	}
 #endif

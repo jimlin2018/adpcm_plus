@@ -20,4 +20,4 @@ uint32_t pp_rep;    /* A -> LSF bracket repairs (levels 2-3) */
 #define adp_decode_f32 adp_pp_decode_f32
 #define adp_version adp_pp_version
 #define adp_tables_version adp_pp_tables_version
-#include "../../deliver/podmic_adpcm_v2/src/podmic_adpcm.c"
+#include "podmic_adpcm.c"   /* from ${L}/src (CMake include path; LIBDIR selects the tree) */
