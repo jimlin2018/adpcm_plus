@@ -1,16 +1,16 @@
-# bench_podmic_lm20：podmic_adpcm（0.8.0）在 nRF54LM20 DK 上的周期测试
+# bench_podmic_lm20：podmic_adpcm（0.9.0）在 nRF54LM20 DK 上的周期测试
 
 用途：在 nRF54LM20 DK（cpuapp，Cortex-M33，128 MHz）上实测 podmic_adpcm 的编码 / 解码周期，
 同时做位精确检查（和 PC 参考输出逐字节、逐样点比较）。只有 RØDE 自己的代码；不用射频、BT、PMIC、GPIO。
 
-- lib/：podmic_adpcm 库，与 adpcm_plus 里 deliver/podmic_adpcm_v2 的 include/src 完全相同。0.8.0（144 帧格式，和 0.7.x 不兼容）的改动：残差量化电平重训、去掉块内自适应、tilt 0.33、编码器自适应音调噪声整形。pv_data_144.c 按 0.8.0 的向量重新生成（输入信号和 14 个丢包的位置不变，期望包和期望解码输出是新的）。120 和 0.7.4 逐位相同，pv_data_120.c 没变。
+- lib/：podmic_adpcm 库，与 adpcm_plus 里 deliver/podmic_adpcm_v2 的 include/src 完全相同。0.9.0（144 帧格式，包长 96 → **87 B**，4.5 bit/样点，和 0.8.x / 0.7.x 不兼容，协议头编解码器版本号 0x83，收发两端必须同时升级）：残差改为两个样点一组 9 bit（23 × 22 级组合码），tilt 0.25，音调整形设置变弱。pv_data_144.c 按 0.9.0 的向量重新生成（输入信号和 14 个丢包的位置不变，期望包（87 B）和期望解码输出是新的；和 nRF54H20 DK 上已通过位精确检查的数据逐项相同）。120 和 0.8.0 / 0.7.4 逐位相同，pv_data_120.c 没变。
 - src/：测试程序（main.c、pbench.c、pprof.c 分段计时、pinst_ol.c ±1 搜索编码器、pmicro.c 指令微测试、
   pv_data_144.c / pv_data_120.c：200 帧测试信号 + 期望包 + 期望解码输出，含 14 个丢包）
 
 ## 编译
 
 本地已验证的环境：NCS v3.4.0（lts），Zephyr 4.4.0（2ea9eb8b），Zephyr SDK GCC。
-0.8.0 的三个组合（144 -O2、144 -O3、120 -O2）都已编过，库没有警告。144 -O2：FLASH 约 293 KB，RAM 约 98 KB（其中码表 3.5 KB）；-O3 的 FLASH 约 329 KB；120 -O2：FLASH 约 258 KB。
+0.9.0 的三个组合（144 -O2、144 -O3、120 -O2）都已编过（nrf54lm20dk/nrf54lm20b/cpuapp，--no-sysbuild），库没有警告。144 -O2：FLASH 约 292 KB，RAM 约 98 KB（其中码表 3.6 KB）；-O3 的 FLASH 约 328 KB；120 -O2：FLASH 约 258 KB。
 
 ```sh
 # 144 样点（3 ms，默认）
@@ -47,7 +47,7 @@ west flash -d build_lm20_144      # 只烧应用核，不需要擦整片
 |---|---|
 | `BENCH,hdr,board=…,soc=…` | 板子 / SoC / Zephyr 版本 |
 | `BENCH,clk,when=…,hz=…` | 用系统定时器校准出来的实际核心时钟（应约 128000000） |
-| `BENCH,lib,podmic_adpcm 0.8.0 frame 144 tables 4,…` | 库版本、帧长、状态大小 |
+| `BENCH,lib,podmic_adpcm 0.9.0 frame 144 tables 5,…` | 库版本、帧长、状态大小 |
 | `BENCH,exact,…,PASS` | 位精确检查：编码包、无丢包解码、有丢包解码全部一致才是 PASS |
 | `BENCH,cyc,enc_openloop,…avg=…,max=…,mhz_avg=…` | 默认编码器，每帧周期数，以及按 48 kHz 帧率折算的 MHz |
 | `BENCH,cyc,dec_good / dec_lost` | 解码一个好包 / 一个丢包（隐藏） |
@@ -71,12 +71,13 @@ west flash -d build_lm20_144      # 只烧应用核，不需要擦整片
 2. 144，-O3（`-DLIB_OPT=-O3`）；
 3. 能跑的话再加 120。
 
-nRF54H20 DK 上 0.8.0 的参考值（144 样点，每帧周期数，库代码在 TCM、码表在 RAM，-O2；括号里是 0.7.4）：
-- 编码 87.5 k（90.3 k）；adp_enc_push 每帧合计 21.1 k；好包解码 18.2 k（19.1 k）；1 编 + 4 解 160.1 k（166.9 k）。
-- adp_enc_finish：p50 65.4 k，p99 65.7 k，最大 66.0 k（0.7.4：67.9 k / 68.4 k / 70.8 k）；强制最坏路径 85.0 k（87.5 k）。
-- 120：1 编 + 4 解 156.4 k，finish p50 57.4 k，和 0.7.4 基本相同。
+nRF54H20 DK 上 0.9.0 的参考值（144 样点，每帧周期数，库代码在 TCM、码表在 RAM，-O2；括号里是 0.8.0）：
+- 编码 88.0 k（87.5 k）；adp_enc_push 每帧合计 21.1 k；好包解码 18.9 k（18.2 k），丢包 15.8 k；1 编 + 4 解 163.5 k，最大 196.4 k（160.1 k）。
+- adp_enc_finish：p50 65.6 k，p99 65.9 k，最大 66.2 k（65.4 k / 65.7 k / 66.0 k）；强制最坏路径 86.6 k（85.8 k）。
+- 位精确检查 PASS（整帧和拆分编码、解码、丢包解码）。
+- 120 和 0.8.0 相同：1 编 + 4 解 156.4 k，finish p50 57.4 k。
 
-按射频组 0.7.2 的 LM20 / H20 比例（约 0.90）估算，0.8.0 在 LM20 上 144 的 1 编 + 4 解约 144 k，以本包实测为准。
+按射频组 0.7.2 的 LM20 / H20 比例（约 0.90）估算，0.9.0 在 LM20 上 144 的 1 编 + 4 解约 147 k，finish 最大约 60 k（128 MHz 上约 0.47 ms），以本包实测为准。TX 编码提前量按 0.6–0.65 ms 设计（含理论最坏路径的余量，见库 README 第 7 节）。
 
 LM20 上 0.7.2 的实测（射频组）：1 编 + 4 解 159.6 k（最大 181.7 k），finish 平均 60.6 k、最大 71.5 k，好包解码 20.1 k。目标：1 编 + 4 解 ≤ 150 k。
 LM20 的代码从 RRAM 执行，码表在 RAM，周期数和 H20 不同，这正是要测的。

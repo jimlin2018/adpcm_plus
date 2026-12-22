@@ -1,8 +1,9 @@
 /*
- * PodMic Air ADPCM: RODE's own forward-adaptive ADPCM, 48 kHz mono, 5 bits per sample.
+ * PodMic Air ADPCM: RODE's own forward-adaptive ADPCM, 48 kHz mono.
  *
- *   Frame format v2 (default):  144 samples (3 ms)   -> 96 bytes
- *   Frame format v0 (option):   120 samples (2.5 ms) -> 81 bytes   (build with -DADP_FRAME_NS=120)
+ *   Frame format v2 (default):  144 samples (3 ms)   -> 87 bytes   (residual 4.5 bits per sample; 0.9.0)
+ *   Frame format v0 (option):   120 samples (2.5 ms) -> 81 bytes   (residual 5 bits per sample; build with -DADP_FRAME_NS=120)
+ *   0.9.0 is not compatible with 0.8.x / 0.7.x at frame 144 (96 B packets); frame 120 is unchanged.
  *
  *   encode: one frame of samples -> one packet      decode: one packet (or NULL = lost) -> one frame
  *
@@ -34,7 +35,7 @@ extern "C" {
 #define ADP_SF_LEN     (ADP_FRAME_NS / ADP_NSUB)
 
 #if ADP_FRAME_NS == 144
-#define ADP_PKT_BYTES  96      /* 768 bits: 3 x 5 scale + 33 LSF + 144 x 5 residual */
+#define ADP_PKT_BYTES  87      /* 696 bits: 3 x 5 scale + 33 LSF + 72 x 9 residual (pairs, 4.5 bit / sample) */
 #define ADP_FLAG_BITS  0
 #elif ADP_FRAME_NS == 120
 #define ADP_PKT_BYTES  81      /* 648 bits: 1 flag + 3 x 5 scale + 32 LSF + 120 x 5 residual */
@@ -115,7 +116,7 @@ int adp_enc_push_f32(adp_enc_t *enc, const float *x, int n);
 int adp_enc_finish(adp_enc_t *enc, uint8_t pkt[ADP_PKT_BYTES]);
 void adp_decode_f32(adp_dec_t *dec, const uint8_t *pkt, float y[ADP_FRAME_NS]);
 
-/* Library and table versions, e.g. "podmic_adpcm 0.6.0 frame 144 tables 2". */
+/* Library and table versions, e.g. "podmic_adpcm 0.9.0 frame 144 tables 5". */
 const char *adp_version(void);
 uint32_t adp_tables_version(void);
 

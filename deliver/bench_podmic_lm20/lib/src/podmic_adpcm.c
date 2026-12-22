@@ -7,16 +7,20 @@
  *     [frame 120 only: 1 bit flag, always 1 = every packet's LSF coded on its own]
  *     3 x 5 bit  scale factors, one per subblock: log2 envelope = sf_min_log2 + index x sf_step
  *     LSF        12 indices (bits per coefficient in adp_tab.lsf_bits; 32 bits at 120, 33 at 144)
- *   residual, 5 bits per sample = bytes 6..: bit 4 sign, bits 0..3 magnitude (16 levels, no zero
- *     level); 8 samples per 5 bytes
+ *   residual = bytes 6..:
+ *     frame 144 (0.9): pairs of samples, 9 bits per pair, code = i0 x 22 + i1 (< 506); sample 2k: 23-level
+ *       quantizer (zero level + 11 magnitudes each sign), sample 2k + 1: 22-level quantizer (11 magnitudes each
+ *       sign, no zero level); i0 / i1 = level index in ascending value order; 8 codes per 9 bytes (4.5 bit / sample)
+ *     frame 120: 5 bits per sample: bit 4 sign, bits 0..3 magnitude (16 levels, no zero level); 8 samples per
+ *       5 bytes
  *
  * Encoder per frame:
  *   - LPC 12 from a window over the previous + current frame: autocorrelation, lag window, white-noise
  *     correction, Levinson, bandwidth expansion;
  *   - LSF, quantized per frame without prediction, interpolated over 3 subblocks;
  *   - scale factor per subblock, open loop (optionally refined, ADP_SF_SEARCH);
- *   - 5-bit residual with an in-block envelope step and noise feedback
- *     W = A(z/g1) / A(z/g2) x (1 - tilt z^-1).
+ *   - residual (144: pair quantizers, 4.5 bit; 120: 5 bit with an in-block envelope step) with noise feedback
+ *     W = A(z/g1) / A(z/g2) x (1 - tilt z^-1); frame 144 also adaptive tonal noise shaping (encoder only).
  * Decoder: synthesis from the packet alone (plus the filter history).
  *   - Lost packet: extrapolation with the last coefficients, fade to silence.
  *   - Next good packet: crossfade.  After mute_after lost packets: restart with a fade-in.
@@ -50,7 +54,7 @@
 #define ADP_PROF_MARK(k) ((void)0)
 #endif
 
-#define LIB_VERSION "podmic_adpcm 0.8.0"
+#define LIB_VERSION "podmic_adpcm 0.9.0"
 #define P ADP_ORDER
 #define N ADP_FRAME_NS
 #define NQ (ADP_ORDER + 1)        /* noise-feedback history length */
@@ -662,6 +666,60 @@ static void hdr_read(const uint8_t *b, int *sfi, int *li)
 	}
 }
 
+#if ADP_PAIR_RES
+/* frame 144: pair codes i0 x L1 + i1 (9 bits each, LSB first, back to back: 8 codes per 9 bytes) */
+#if ADP_RQ_L0 * ADP_RQ_L1 > 512 || N % 16 != 0
+#error "pair code must fit 9 bits; 8 codes per group"
+#endif
+#define PC(k) ((uint32_t)idx[2 * (k)] * (uint32_t)ADP_RQ_L1 + (uint32_t)idx[2 * (k) + 1])
+static void res_write(uint8_t *b, const uint8_t *idx)
+{
+	for (int g = 0; g < N / 16; g++, b += 9, idx += 16) {   /* 8 codes = 72 bits = 9 bytes */
+		const uint32_t c3 = PC(3), c7 = PC(7);
+		const uint32_t w0 = PC(0) | PC(1) << 9 | PC(2) << 18 | c3 << 27;
+		const uint32_t w1 = c3 >> 5 | PC(4) << 4 | PC(5) << 13 | PC(6) << 22 | c7 << 31;
+
+		b[0] = (uint8_t)w0;
+		b[1] = (uint8_t)(w0 >> 8);
+		b[2] = (uint8_t)(w0 >> 16);
+		b[3] = (uint8_t)(w0 >> 24);
+		b[4] = (uint8_t)w1;
+		b[5] = (uint8_t)(w1 >> 8);
+		b[6] = (uint8_t)(w1 >> 16);
+		b[7] = (uint8_t)(w1 >> 24);
+		b[8] = (uint8_t)(c7 >> 1);
+	}
+}
+#undef PC
+
+/* -> idx[2k] = i0 (quantizer 0, rq_lev[0..]), idx[2k+1] = ADP_RQ_T + i1 (quantizer 1). A code >= L0 x L1 (never
+ * written by the encoder) decodes deterministically: i0 = code / L1 <= 511 / L1 < ADP_RQ_T reads a padding entry
+ * (the top level). */
+static inline void res_split(uint32_t c, uint8_t *idx)
+{
+	const uint32_t i0 = c / (uint32_t)ADP_RQ_L1;
+
+	idx[0] = (uint8_t)i0;
+	idx[1] = (uint8_t)(ADP_RQ_T + (c - i0 * (uint32_t)ADP_RQ_L1));
+}
+
+static void res_read(const uint8_t *b, uint8_t *idx)
+{
+	for (int g = 0; g < N / 16; g++, b += 9, idx += 16) {
+		const uint32_t w0 = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+		const uint32_t w1 = (uint32_t)b[4] | (uint32_t)b[5] << 8 | (uint32_t)b[6] << 16 | (uint32_t)b[7] << 24;
+
+		res_split(w0 & 511U, idx);
+		res_split((w0 >> 9) & 511U, idx + 2);
+		res_split((w0 >> 18) & 511U, idx + 4);
+		res_split((w0 >> 27 | w1 << 5) & 511U, idx + 6);
+		res_split((w1 >> 4) & 511U, idx + 8);
+		res_split((w1 >> 13) & 511U, idx + 10);
+		res_split((w1 >> 22) & 511U, idx + 12);
+		res_split((w1 >> 31 | (uint32_t)b[8] << 1) & 511U, idx + 14);
+	}
+}
+#else
 static void res_write(uint8_t *b, const uint8_t *idx)
 {
 	for (int g = 0; g < N / 8; g++, b += 5, idx += 8) {
@@ -694,6 +752,7 @@ static void res_read(const uint8_t *b, uint8_t *idx)
 		idx[7] = (uint8_t)(hi >> 3);
 	}
 }
+#endif
 
 /* ------------------------------------------------------------------ shared pieces */
 
@@ -734,6 +793,27 @@ static void lsf_dequant(const int *idx, float *lsf)
 /* 5-bit index of u: magnitude by 4 integer compares on the float bits (non-negative floats order
  * like their bit patterns), sign bit 4 (u = -0 counts as positive)
  */
+#if ADP_PAIR_RES
+/* frame 144: level index of u for quantizer t (ascending values): magnitude m by 4 integer compares on the float
+ * bits against rq_thr[t] (unused thresholds 3e38 are never reached), then u < 0: NM - 1 - m, else NM - MID + m
+ * (u = -0 counts as positive; with a zero level both give NM - 1 for m = 0)
+ */
+static inline int quant_rq(float u, const float *t, int offn, int offp)
+{
+	const uint32_t ub = fbits(u), au = ub & 0x7FFFFFFFu;
+	int m = au >= fbits(t[7]) ? 8 : 0;
+
+	m += au >= fbits(t[m + 3]) ? 4 : 0;
+	m += au >= fbits(t[m + 1]) ? 2 : 0;
+	m += au >= fbits(t[m]) ? 1 : 0;
+	return ((ub >> 31) & (au != 0U)) ? offn - m : offp + m;
+}
+#define QUANT0(u) quant_rq((u), adp_tab.rq_thr[0], ADP_RQ_NM0 - 1, ADP_RQ_NM0 - ADP_RQ_MID0)
+#define QUANT1(u) quant_rq((u), adp_tab.rq_thr[1], ADP_RQ_NM1 - 1, ADP_RQ_NM1 - ADP_RQ_MID1)
+#define LEV_DEC (adp_tab.rq_lev)   /* decoder: res_read's indices address both quantizers' tables */
+#define LEV0 (adp_tab.rq_lev)
+#define LEV1 (adp_tab.rq_lev + ADP_RQ_T)
+#else
 static inline int quant(float u)
 {
 	const uint32_t ub = fbits(u), au = ub & 0x7FFFFFFFu;
@@ -745,6 +825,12 @@ static inline int quant(float u)
 	m += au >= fbits(t[m]) ? 1 : 0;
 	return (int)((ub >> 31) & (au != 0U)) << 4 | m;
 }
+#define QUANT0(u) quant(u)
+#define QUANT1(u) quant(u)
+#define LEV_DEC (adp_tab.lev_signed)
+#define LEV0 (adp_tab.lev_signed)
+#define LEV1 (adp_tab.lev_signed)
+#endif
 
 #if ADP_FINE_ADAPT
 /* envelope = 2^sfq x 2^(ej / 100), ej = in-block offset (integer, clamped to +-fine_clamp_i) */
@@ -819,16 +905,20 @@ struct encbuf {
  * frame >= 0.042 rad) and tones (median 0.037..0.065, floor 0.029 rad).
  * Hysteresis: off -> on after TN_RUN_ON consecutive frames with gap < TN_GAP_ON; on -> off after TN_RUN_OFF
  * consecutive frames with gap >= TN_GAP_OFF (or failed analysis). While on, the shaping amount is
- * t = (TN_GAP_ON - gap) / (TN_GAP_ON - TN_GAP_FULL) clipped to [0, 1]; while off t = 0. t = 0 gives exactly
- * the table noise feedback; t = 1 the tonal setting g1 TN_G1, g2 TN_G2, tilt TN_TILT. */
+ * t = (TN_GAP_ON - gap) / (TN_GAP_ON - TN_GAP_FULL) clipped to [TN_TMIN, 1]; while off t = 0. t = 0 gives exactly
+ * the table noise feedback; t = 1 the tonal setting g1 TN_G1, g2 TN_G2, tilt TN_TILT.
+ * 0.9 (87 B, 4.5 bit / sample): the tonal setting is g1 = g2 = 0.6 (no spectral weighting from A(z)) with a slight
+ * negative tilt, at least TN_TMIN of it while on (0.8: g1 0.85, g2 0.6, tilt 0.1, no minimum). At 4.5 bit the
+ * formant-following setting of 0.8 raised the tone clips' total error above 0.7.4 without helping ViSQOL. */
 #define TN_GAP_ON   0.040f
 #define TN_GAP_FULL 0.032f
 #define TN_GAP_OFF  0.045f
 #define TN_RUN_ON   3
 #define TN_RUN_OFF  3
-#define TN_G1       0.85f
+#define TN_G1       0.6f
 #define TN_G2       0.6f
-#define TN_TILT     0.1f
+#define TN_TILT     (-0.15f)
+#define TN_TMIN     0.25f
 
 static float tonal_amount(adp_enc_t *h, int ok, const float *lsf)
 {
@@ -859,6 +949,7 @@ static float tonal_amount(adp_enc_t *h, int ok, const float *lsf)
 	}
 	t = (TN_GAP_ON - gap) / (TN_GAP_ON - TN_GAP_FULL);
 	t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+	t = t < TN_TMIN ? TN_TMIN : t;
 	h->n_tonal += t > 0.0f;
 	return t;
 }
@@ -902,13 +993,13 @@ static void nf_design(struct encbuf *w, const float *a, float t)
  * fq = sum nb q[n-k], fe = sum nk e[n-k]; returns the index, writes eps and the q state
  */
 static inline int enc_one(float x, float px, float ae, float fq, float fe, float env, float inv, float *err,
-			  float *eps, float *qn)
+			  float *eps, float *qn, int t)
 {
 	const float pr = px - ae;
 	const float fb = fq - fe;
 	const float d = (x - pr) - fb;
-	const int id = quant(d * inv);
-	const float dq = adp_tab.lev_signed[id] * env;
+	const int id = t ? QUANT1(d * inv) : QUANT0(d * inv);
+	const float dq = (t ? LEV1 : LEV0)[id] * env;
 	const float v = clamp2(pr + dq);
 
 	*err += (d - dq) * (d - dq);
@@ -962,7 +1053,7 @@ static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, in
 		}
 		float env = ENV_G(g, ej);
 		float inv = ENV_I(gi, ej);
-		const int id0 = enc_one(xs[0], ps[0], ae0, fq0, fe0, env, inv, &err, &e[0], &q[0]);
+		const int id0 = enc_one(xs[0], ps[0], ae0, fq0, fe0, env, inv, &err, &e[0], &q[0], 0);
 
 		FINE_STEP(ej, id0 & 15);
 		ae1 += a[0] * e[0];
@@ -970,7 +1061,7 @@ static float enc_sub(struct encbuf *w, const float *a, const float *x, int b, in
 		fq1 += nb[0] * q[0];
 		env = ENV_G(g, ej);
 		inv = ENV_I(gi, ej);
-		const int id1 = enc_one(xs[1], ps[1], ae1, fq1, fe1, env, inv, &err, &e[1], &q[1]);
+		const int id1 = enc_one(xs[1], ps[1], ae1, fq1, fe1, env, inv, &err, &e[1], &q[1], 1);
 
 		FINE_STEP(ej, id1 & 15);
 		if (ix != NULL) {
@@ -1300,7 +1391,7 @@ void adp_decode_f32(adp_dec_t *h, const uint8_t *in, float out[ADP_FRAME_NS])
 
 		for (int b = 0; b < ADP_NSUB; b++) {
 			const float g = adp_exp2(sf_log2(sfi[b]));
-			const float *lv = adp_tab.lev_signed, *A = h->s.a[b];
+			const float *lv = LEV_DEC, *A = h->s.a[b];
 			const float a0 = A[0], a1 = A[1], a2 = A[2], a3 = A[3], a4 = A[4], a5 = A[5];
 			const float a6 = A[6], a7 = A[7], a8 = A[8], a9 = A[9], a10 = A[10], a11 = A[11];
 			int ej = 0, i = 0;
@@ -1335,7 +1426,7 @@ void adp_decode_f32(adp_dec_t *h, const uint8_t *in, float out[ADP_FRAME_NS])
 #else
 	for (int b = 0; b < ADP_NSUB; b++) {
 		const float g = adp_exp2(sf_log2(sfi[b]));
-		const float *lv = adp_tab.lev_signed;
+		const float *lv = LEV_DEC;
 		float al[P];
 		int ej = 0;
 

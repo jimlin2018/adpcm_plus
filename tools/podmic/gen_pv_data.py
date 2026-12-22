@@ -6,7 +6,7 @@ old file; packets / dec come from VEC_DIR/v1_speechlike{.adp,_dec.wav}; dec_loss
 of those 200 packets with pv_loss."""
 import sys, re, wave, struct, subprocess, tempfile, os
 F, vd, old, out, ver, tool = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
-PK = {144: 96, 120: 81}[F]; N = 200
+PK = {144: 87, 120: 81}[F]; N = 200   # 0.9.0: 144 = 87 B
 src = open(old).read()
 pv_in = re.search(r'const int16_t pv_in\[\d+\] = \{([^}]*)\}', src).group(1)
 assert len(pv_in.split(',')) == N * F

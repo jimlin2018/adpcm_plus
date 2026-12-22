@@ -1,7 +1,7 @@
 /*
  * PodMic Air ADPCM: host tool for the test vectors (PC; not for the target).
  *
- *   adp_tool enc   IN.wav OUT.adp                     encode (OUT.adp = packets, ADP_PKT_BYTES each (96 at frame 144, 81 at 120), back to back)
+ *   adp_tool enc   IN.wav OUT.adp                     encode (OUT.adp = packets, ADP_PKT_BYTES each (87 at frame 144, 81 at 120), back to back)
  *   adp_tool dec   IN.adp OUT.wav [LOSS.txt]          decode; LOSS.txt: one 0/1 per packet (1 = lost)
  *   adp_tool check IN.wav REF.adp REF_DEC.wav [LOSS.txt REF_LOSS_DEC.wav]
  *        encodes IN.wav and compares the packets with REF.adp byte for byte, decodes REF.adp and

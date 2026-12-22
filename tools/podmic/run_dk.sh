@@ -4,7 +4,7 @@
 # usage: FRAME=144 run_dk2.sh TAG [extra cmake args]
 set -e
 TAG=${1:?tag}; shift
-FRAME=${FRAME:-144}; PB=$([ $FRAME = 144 ] && echo 96 || echo 81)
+FRAME=${FRAME:-144}; PB=${PB:-$([ $FRAME = 144 ] && echo 87 || echo 81)}
 A=/home/jim/adpcm_plus; L=${LIBDIR:-$A/deliver/podmic_adpcm_v2}; O=$A/out/podmic_opt/$TAG
 mkdir -p $O
 cd $L/test && make -s all && timeout 300 make -s check > $O/check.txt 2>&1; echo "host PASS count: $(grep -c '^PASS' $O/check.txt) / 8"
