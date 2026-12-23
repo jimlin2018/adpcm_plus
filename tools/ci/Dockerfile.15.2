@@ -1,0 +1,2 @@
+FROM gcc:15.2
+RUN apt-get update -qq && apt-get install -y -qq clang make >/dev/null && rm -rf /var/lib/apt/lists/*
