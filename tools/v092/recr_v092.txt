@@ -1,0 +1,4 @@
+s2_v092 sweep        n  200 med   5.00 p90   10.00 mean    5.79 notrec 0
+s2_v092 v4_tones     n  200 med   5.00 p90   17.50 mean    8.81 notrec 0
+s2_v092 tone_bursts  n  200 med   2.50 p90   20.00 mean    4.95 notrec 0
+s2_v092 whistle      n  200 med   7.50 p90   10.00 mean    5.86 notrec 0

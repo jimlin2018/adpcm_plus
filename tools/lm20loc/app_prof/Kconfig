@@ -1,0 +1,15 @@
+# hendrix_rxlm's board defaults (application/boards/rode/hendrix_rxlm/Kconfig.defconfig) give values to these
+# symbols; the wmp_nrf module that declares them (drivers/usb_common/Kconfig) is not part of this test build, so
+# without these declarations Kconfig aborts ("defined without a type"). Not used by the test.
+config RODE_MFI_UID
+	string
+config RODE_MFI_PROTOCOL_ID
+	int
+config RODE_USBD_MANUFACTURER
+	string
+config RODE_USBD_PRODUCT
+	string
+config RODE_USBD_PID
+	hex
+
+source "Kconfig.zephyr"

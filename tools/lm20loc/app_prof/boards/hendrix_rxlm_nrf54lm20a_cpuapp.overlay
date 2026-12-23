@@ -1,0 +1,7 @@
+/* hendrix_rxlm normally links the application into slot0 behind MCUboot (RxLM sysbuild). This test is a
+ * plain image without MCUboot (--no-sysbuild): link it at the start of RRAM instead. */
+/ {
+	chosen {
+		/delete-property/ zephyr,code-partition;
+	};
+};
